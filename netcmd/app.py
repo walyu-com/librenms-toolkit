@@ -293,6 +293,11 @@ def db_init():
         l2cols = [r[1] for r in conn.execute("PRAGMA table_info(ipm_l2)").fetchall()]
         if "transit" not in l2cols:  # port leading to another switch whose MAC table is collected
             conn.execute("ALTER TABLE ipm_l2 ADD COLUMN transit INTEGER NOT NULL DEFAULT 0")
+        ccols = [r[1] for r in conn.execute("PRAGMA table_info(ipm_collectors)").fetchall()]
+        if "out_l3" not in ccols:  # full transcript of the last pass, per role (older passes: data in the tables)
+            conn.execute("ALTER TABLE ipm_collectors ADD COLUMN out_l3 TEXT")
+            conn.execute("ALTER TABLE ipm_collectors ADD COLUMN out_l2 TEXT")
+            conn.execute("UPDATE ipm_runs SET output=NULL")
         mcols = [r[1] for r in conn.execute("PRAGMA table_info(ipm_mac)").fetchall()]
         for col, typ in (("loc_reason", "TEXT"), ("port_macs", "INTEGER"), ("sightings", "INTEGER"), ("loc_seen", "TEXT")):
             if col not in mcols:
@@ -1681,7 +1686,7 @@ def port_is_transit(port, detect, src_ips, src_names):
 def collect_cisco(col, want_l3, want_l2, st):
     """One SSH/Telnet session: ARP tables (L3) and/or MAC table (L2). Return a result dict."""
     res = {"ip": col["ip"], "ok": False, "error": "", "name": col.get("name") or col["ip"], "arp": [], "mac": [],
-           "trunks": [], "local": set(), "detect": dict(col.get("detect") or {}), "output": "", "l3": want_l3,
+           "trunks": [], "local": set(), "detect": dict(col.get("detect") or {}), "output": "", "out_l3": "", "out_l2": "", "l3": want_l3,
            "l2": want_l2}
     ovr = col.get("ovr") or {}
     try:
@@ -1693,7 +1698,7 @@ def collect_cisco(col, want_l3, want_l2, st):
     if conn is None:
         res["error"] = err
         return res
-    parts = []
+    parts, split = [], None
     try:
         res["name"] = device_name(conn) or res["name"]
         try:
@@ -1724,6 +1729,7 @@ def collect_cisco(col, want_l3, want_l2, st):
                 else:
                     det["vrf_error"] = "ARP rejected for VRF %s" % v
             res["local"] |= {a["mac"] for a in res["arp"] if a["local"]}
+        split = len(parts)
         if want_l2:
             mac_cmd = (ovr.get("mac_cmd") or st.get("ipm_mac_cmd") or "show mac address-table").strip()
             out = _show(conn, mac_cmd, prompt, parts)
@@ -1761,7 +1767,10 @@ def collect_cisco(col, want_l3, want_l2, st):
         res["error"] = "Session error: %s" % _last_line(exc)
         return res
     finally:
-        res["output"] = "\n".join(parts)[-20000:]
+        cut = split if split is not None else len(parts)
+        res["out_l3"] = "\n".join(parts[:cut]) if want_l3 else ""
+        res["out_l2"] = "\n".join(parts[cut:] if want_l3 else parts) if want_l2 else ""
+        res["output"] = res["out_l3"] or res["out_l2"]
         try:
             conn.disconnect()
         except Exception:
@@ -1771,7 +1780,8 @@ def collect_cisco(col, want_l3, want_l2, st):
 def collect_pfsense(col, st):
     """pfSense ARP table over SSH (exec, no shell menu): arp --libxo json -an."""
     res = {"ip": col["ip"], "ok": False, "error": "", "name": col.get("name") or col["ip"], "arp": [], "mac": [],
-           "trunks": [], "local": set(), "detect": dict(col.get("detect") or {}), "output": "", "l3": True, "l2": False}
+           "trunks": [], "local": set(), "detect": dict(col.get("detect") or {}), "output": "", "out_l3": "", "out_l2": "",
+           "l3": True, "l2": False}
     try:
         auth, port, _label = collector_access(col)
         import paramiko
@@ -1794,7 +1804,7 @@ def collect_pfsense(col, st):
             if local:
                 res["local"].add(mac)
         res["detect"].update(vrf_cmd="none", vrfs=[], vrf_ts=now(), vrf_error="")
-        res["output"] = "arp --libxo json -an: %d entries" % len(res["arp"])
+        res["output"] = res["out_l3"] = "$ arp --libxo json -an  (%d entries)\n%s" % (len(res["arp"]), data)
         res["ok"] = True
     except Exception as exc:
         res["error"] = _last_line(exc)
@@ -2092,7 +2102,9 @@ def ipm_min_seconds(cols=None):
 
 def load_collectors(only_enabled=True):
     with db() as conn:
-        rows = conn.execute("SELECT * FROM ipm_collectors" + (" WHERE enabled=1" if only_enabled else "") +
+        rows = conn.execute("SELECT ip, device_id, name, os, kind, role_l3, role_l2, cred_id, port, transport, enabled, ovr, detect, "
+                            "last_l3, ok_l3, err_l3, last_l2, ok_l2, err_l2, refresh, created, updated FROM ipm_collectors" +
+                            (" WHERE enabled=1" if only_enabled else "") +
                             " ORDER BY LOWER(name), ip").fetchall()
     cols = []
     for r in rows:
@@ -2148,7 +2160,7 @@ def collect_pass(force=False, only_ip=None):
                         r = f.result()
                     except Exception as exc:
                         r = {"ip": c["ip"], "ok": False, "error": "Internal error: %s" % exc, "arp": [], "mac": [],
-                             "trunks": [], "local": set(), "detect": c.get("detect") or {}, "output": "",
+                             "trunks": [], "local": set(), "detect": c.get("detect") or {}, "output": "", "out_l3": "", "out_l2": "",
                              "name": c["name"], "l3": l3, "l2": l2}
                     r["duration"] = round(time.time() - t0, 1)
                     results.append((c, l3, l2, r))
@@ -2174,9 +2186,13 @@ def collect_pass(force=False, only_ip=None):
             for c, l3, l2, r in results:
                 fields = {"refresh": 0, "detect": json.dumps(r["detect"]), "name": r["name"] or c["name"]}
                 if l3:
-                    fields.update(last_l3=t, err_l3=r["error"] if not r["ok"] else "")
+                    fields.update(last_l3=t, err_l3=r["error"] if not r["ok"] else "",
+                                  out_l3="%s  %s - %s\n%s" % (t, "ok" if r["ok"] else "ERROR", r["error"] or "%d ARP entries" % len(r["arp"]),
+                                                             r.get("out_l3") or r["output"]))
                 if l2:
-                    fields.update(last_l2=t, err_l2=r["error"] if not r["ok"] else "")
+                    fields.update(last_l2=t, err_l2=r["error"] if not r["ok"] else "",
+                                  out_l2="%s  %s - %s\n%s" % (t, "ok" if r["ok"] else "ERROR", r["error"] or "%d MAC entries" % len(r["mac"]),
+                                                             r.get("out_l2") or ""))
                 if r["ok"]:
                     if l3:
                         for a in r["arp"]:
@@ -2198,9 +2214,9 @@ def collect_pass(force=False, only_ip=None):
                 for role, on in (("L3", l3), ("L2", l2)):
                     if on:
                         n = len(r["arp"]) if role == "L3" else len(r["mac"])
-                        conn.execute("INSERT INTO ipm_runs(started, finished, collector, role, status, entries, error, output, duration) "
-                                     "VALUES(?,?,?,?,?,?,?,?,?)", (t, now(), c["ip"], role, "ok" if r["ok"] else "error", n,
-                                                                    r["error"], r["output"], r["duration"]))
+                        conn.execute("INSERT INTO ipm_runs(started, finished, collector, role, status, entries, error, duration) "
+                                     "VALUES(?,?,?,?,?,?,?,?)", (t, now(), c["ip"], role, "ok" if r["ok"] else "error", n,
+                                                                  r["error"], r["duration"]))
             live_l3 = ipm_apply_l3(conn, l3_sights, t, "cli") if l3_sights else set()
             if l2_sights:
                 ipm_apply_l2(conn, l2_sights, t, "cli", local_macs, grace=grace2)
@@ -3383,7 +3399,7 @@ IPM_COLLECTORS = IPM_NAV + """
   <td class="mut">{{ c.account }} / {{ c.port_txt }}</td>
   <td>{% if c.role_l3 %}{% if c.err_l3 %}<span class="err" title="{{ c.err_l3 }}">&#10007; {{ c.last_l3 or '' }}</span>{% elif c.last_l3 %}<span class="s-ok">&#10003;</span> {{ c.last_l3[5:16] }}{% else %}<span class="mut">never</span>{% endif %}{% endif %}</td>
   <td>{% if c.role_l2 %}{% if c.err_l2 %}<span class="err" title="{{ c.err_l2 }}">&#10007; {{ c.last_l2 or '' }}</span>{% elif c.last_l2 %}<span class="s-ok">&#10003;</span> {{ c.last_l2[5:16] }}{% else %}<span class="mut">never</span>{% endif %}{% endif %}</td>
-  <td style="white-space:nowrap"><a class="cli" href="{{ url_for('ipm_collector_edit', ip=c.ip) }}">Edit</a> <a class="cli" href="{{ url_for('ipm_runs', ip=c.ip) }}">Runs</a></td></tr>
+  <td style="white-space:nowrap"><a class="cli" href="{{ url_for('ipm_collector_edit', ip=c.ip) }}">Edit</a> <a class="cli" href="{{ url_for('ipm_runs', ip=c.ip) }}">Last result</a></td></tr>
   {% if c.err_l3 or c.err_l2 %}<tr data-k="{{ (c.name ~ ' ' ~ c.ip)|lower }}" data-t="{{ c.kind }}" data-r="{{ rl }}" data-e="err" data-o="{{ '' if c.enabled else 'off' }}" class="cerr"><td></td><td colspan="10" class="err">{{ c.err_l3 or c.err_l2 }}</td></tr>{% endif %}
  {% else %}<tr><td colspan="11" class="mut">No collector yet: Add devices above.</td></tr>{% endfor %}
  </table>
@@ -3435,11 +3451,19 @@ IPM_COLLECTOR_EDIT = IPM_NAV + """
 </form>"""
 
 IPM_RUNS = IPM_NAV + """
+{% if col %}<div class="card"><div class="bar"><b>Last result of {{ col.name }}</b><span class="mut">{{ col.ip }} - full transcript of the last pass
+ (earlier passes: their data is in the IP-MAC history)</span><a class="btn sec" href="{{ url_for('ipm_collector_edit', ip=col.ip) }}">Edit</a></div>
+ {% for role, out in (('L3', col.out_l3), ('L2', col.out_l2)) %}{% if out %}
+ <details {{ 'open' if loop.first or not col.out_l3 }}><summary><b>{{ role }}</b> - {{ out.split('\n', 1)[0] }}
+  <a class="cli" href="{{ url_for('ipm_last_result', ip=col.ip, role=role|lower) }}">.txt</a></summary><pre>{{ out.split('\n', 1)[1] if '\n' in out else '' }}</pre></details>
+ {% endif %}{% else %}<div class="mut">No pass yet.</div>{% endfor %}
+ {% if not col.out_l3 and not col.out_l2 %}<div class="mut">No result kept yet: it appears after the next pass of this collector.</div>{% endif %}
+</div>{% endif %}
 <div class="card"><div class="bar"><b>Collection runs{% if ip %} of {{ ip }}{% endif %}</b><span class="mut">last 200, kept 30 days</span></div>
-<table><tr><th>Date</th><th>Collector</th><th>Role</th><th>Status</th><th>Entries</th><th>Duration</th><th>Error / transcript</th></tr>
-{% for r in rows %}<tr><td>{{ r.started }}</td><td>{{ r.collector }}</td><td>{{ r.role }}</td><td class="s-{{ 'ok' if r.status == 'ok' else 'conn_error' }}">{{ r.status }}</td>
- <td>{{ r.entries }}</td><td>{{ r.duration }} s</td><td>{% if r.error %}<div class="err">{{ r.error }}</div>{% endif %}
- {% if r.output %}<details><summary>transcript</summary><pre>{{ r.output }}</pre></details>{% endif %}</td></tr>
+<table><tr><th>Date</th><th>Collector</th><th>Role</th><th>Status</th><th>Entries</th><th>Duration</th><th>Error</th></tr>
+{% for r in rows %}<tr><td>{{ r.started }}</td><td><a href="{{ url_for('ipm_runs', ip=r.collector) }}">{{ names.get(r.collector, r.collector) }}</a></td><td>{{ r.role }}</td>
+ <td class="s-{{ 'ok' if r.status == 'ok' else 'conn_error' }}">{{ r.status }}</td>
+ <td>{{ r.entries }}</td><td>{{ r.duration }} s</td><td>{% if r.error %}<span class="err">{{ r.error }}</span>{% endif %}</td></tr>
 {% else %}<tr><td colspan="7" class="mut">No run yet (the collector runs every minute and starts what is due).</td></tr>{% endfor %}</table></div>"""
 
 IPM_TRACE = IPM_NAV + """
@@ -3462,6 +3486,7 @@ IPM_TRACE = IPM_NAV + """
 # ---------------------------------------------------------------------------
 PUBLIC_ENDPOINTS = {"login", "logo", "static"}
 ADMIN_ENDPOINTS = {"index", "start_run", "script_edit", "script_delete", "settings_page", "ipm_collectors", "ipm_collectors_bulk",
+                   "ipm_last_result",
                    "ipm_collector_edit", "ipm_refresh", "ipm_credentials", "ipm_credential_delete", "ipm_runs"}
 
 
@@ -3716,12 +3741,31 @@ def ipm_collector_edit(ip):
 @app.route("/collectors/runs")
 def ipm_runs():
     ip = request.args.get("ip", "").strip()
+    col = None
     with db() as conn:
+        names = {r["ip"]: r["name"] for r in conn.execute("SELECT ip, name FROM ipm_collectors").fetchall()}
         if ip:
-            rows = conn.execute("SELECT * FROM ipm_runs WHERE collector=? ORDER BY id DESC LIMIT 200", (ip,)).fetchall()
+            rows = conn.execute("SELECT id, started, collector, role, status, entries, error, duration FROM ipm_runs "
+                                "WHERE collector=? ORDER BY id DESC LIMIT 200", (ip,)).fetchall()
+            r = conn.execute("SELECT ip, name, out_l3, out_l2 FROM ipm_collectors WHERE ip=?", (ip,)).fetchone()
+            col = dict(r) if r else None
         else:
-            rows = conn.execute("SELECT * FROM ipm_runs ORDER BY id DESC LIMIT 200").fetchall()
-    return page("Collectors", IPM_RUNS, tab="collectors", rows=[dict(r) for r in rows], ip=ip, user=g.get("user"))
+            rows = conn.execute("SELECT id, started, collector, role, status, entries, error, duration FROM ipm_runs "
+                                "ORDER BY id DESC LIMIT 200").fetchall()
+    return page("Collectors", IPM_RUNS, tab="collectors", rows=[dict(r) for r in rows], ip=ip, col=col, names=names,
+                user=g.get("user"))
+
+
+@app.route("/collectors/<ip>/last.txt")
+def ipm_last_result(ip):
+    role = "l2" if request.args.get("role") == "l2" else "l3"
+    with db() as conn:
+        r = conn.execute("SELECT name, out_" + role + " AS out FROM ipm_collectors WHERE ip=?", (ip,)).fetchone()
+    if not r or not r["out"]:
+        abort(404)
+    fname = "netcmd-%s-%s.txt" % (re.sub(r"[^0-9A-Za-z._-]+", "_", r["name"] or ip), role)
+    return Response(r["out"] + "\n\n" + EXPORT_MARK + "\n", mimetype="text/plain",
+                    headers={"Content-Disposition": "inline; filename=" + fname})
 
 
 @app.route("/collectors/refresh", methods=["POST"])

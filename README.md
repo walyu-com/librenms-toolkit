@@ -127,7 +127,8 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
   or one. Advised minimum: 60 s per L3 collector + 30 s per L2 collector; a lower value is applied
   only after confirming the traffic overload risk.
 - Collection: `netcmd-collect.timer` runs `app.py --collect` every minute (user `netcmd`), which
-  runs only what is due. Collection logs: IP-MAC > Collectors > Runs (30 days).
+  runs only what is due. IP-MAC > Collectors > Last result: full transcript of the last pass of a
+  collector (L3 and L2, `.txt`); run list (status, entries, duration, error) kept 30 days.
 
 ### Access
 
