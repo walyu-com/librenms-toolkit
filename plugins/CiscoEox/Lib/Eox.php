@@ -554,4 +554,196 @@ TXT;
 
         return $settings;
     }
+
+    /*
+     * ------------------------------------------------------------------
+     * Lifecycle report: one row per device, urgency class, reasons.
+     * ------------------------------------------------------------------
+     */
+
+    // rank => [label, short label, color]
+    public const CLASSES = [
+        1 => ['1 - Replace', 'Replace', '#a94442'],
+        2 => ['2 - Update IOS', 'Update IOS', '#d9534f'],
+        3 => ['? - To complete', 'To complete', '#777777'],
+        4 => ['3 - Plan', 'Plan', '#f0ad4e'],
+        5 => ['4 - Watch', 'Watch', '#5bc0de'],
+        6 => ['5 - OK', 'OK', '#5cb85c'],
+    ];
+
+    public static function reportMonths(array $settings): int
+    {
+        $m = (int) ($settings['report_months'] ?? 18);
+
+        return $m > 0 && $m <= 120 ? $m : 18;
+    }
+
+    /**
+     * Months between today and a date (negative when past), one decimal.
+     */
+    protected static function monthsFrom(string $date): ?float
+    {
+        $ts = strtotime($date);
+        if ($date === '' || $ts === false) {
+            return null;
+        }
+
+        return round(($ts - strtotime(date('Y-m-d'))) / (30.44 * 86400), 1);
+    }
+
+    /**
+     * Report row of one device (array with device_id, hostname, sysName, os, hardware, version, groups).
+     * Rank: 1 replace, 2 update IOS, 3 to complete, 4 plan, 5 watch, 6 OK (the most urgent reason wins).
+     */
+    public static function reportRow(array $settings, array $d, array $na, int $months): array
+    {
+        $os = (string) ($d['os'] ?? '');
+        $version = self::normalizeVersion($d['version'] ?? '');
+        $hw = self::hardwareLifecycle($settings, $d['hardware'] ?? '');
+        $sw = self::softwareLifecycle($settings, $os, $version);
+        $today = date('Y-m-d');
+        $horizon = date('Y-m-d', strtotime('+' . $months . ' months'));
+        $rank = 6;
+        $reasons = [];
+        $add = function (int $r, string $text) use (&$rank, &$reasons) {
+            $reasons[] = ['rank' => $r, 'text' => $text];
+            $rank = min($rank, $r);
+        };
+        $in = function (string $date) {
+            $m = self::monthsFrom($date);
+
+            return $m === null ? '' : ($m < 0 ? sprintf('%.0f months ago', -$m) : sprintf('in %.0f months', $m));
+        };
+
+        // hardware: d1 End-of-Sale, d2 End of Vulnerability/Security Support, d3 Last Date of Support
+        if ($hw === null || $hw['status'] === 'todo') {
+            $add(3, 'Hardware lifecycle unknown for ' . ($d['hardware'] ?: 'this model') . ' (Settings > hardware table)');
+        } elseif ($hw['status'] === 'eol') {
+            if ($hw['d3'] !== '' && $hw['d3'] < $today) {
+                $add(1, 'Hardware past its Last Date of Support (' . $hw['d3'] . ')');
+            } elseif ($hw['d2'] !== '' && $hw['d2'] < $today) {
+                $add(1, 'Hardware past its end of security support (' . $hw['d2'] . '): no more security fixes');
+            } else {
+                foreach (['d2' => 'end of security support', 'd3' => 'Last Date of Support'] as $k => $label) {
+                    if ($hw[$k] !== '' && $hw[$k] <= $horizon) {
+                        $add(4, 'Hardware ' . $label . ' on ' . $hw[$k] . ' (' . $in($hw[$k]) . ')');
+                        break;
+                    }
+                }
+            }
+            if ($hw['d1'] !== '' && $hw['d1'] < $today) {
+                $add(5, 'Hardware End-of-Sale since ' . $hw['d1']);
+            }
+        }
+
+        // software train: d1 End of SW Maintenance, d2 End of Vulnerability/Security Support, d3 Last Date of Support
+        $train = self::trainOf($os, $version);
+        if ($version === '') {
+            $add(3, 'IOS version unknown in LibreNMS');
+        } elseif ($sw === null || $sw['status'] === 'todo') {
+            $add(3, 'IOS train ' . $train . ' lifecycle unknown (Settings > software table)');
+        } elseif ($sw['status'] === 'eol') {
+            if ($sw['d2'] !== '' && $sw['d2'] < $today) {
+                $add(2, 'IOS train ' . $sw['key'] . ' past its end of security support (' . $sw['d2'] . '): move to a supported train');
+            } elseif ($sw['d3'] !== '' && $sw['d3'] < $today) {
+                $add(2, 'IOS train ' . $sw['key'] . ' past its Last Date of Support (' . $sw['d3'] . ')');
+            } else {
+                if ($sw['d1'] !== '' && $sw['d1'] < $today) {
+                    $add(4, 'IOS train ' . $sw['key'] . ' past its end of software maintenance (' . $sw['d1'] . ')');
+                }
+                foreach (['d2' => 'end of security support', 'd3' => 'Last Date of Support'] as $k => $label) {
+                    if ($sw[$k] !== '' && $sw[$k] <= $horizon) {
+                        $add(4, 'IOS train ' . $sw['key'] . ' ' . $label . ' on ' . $sw[$k] . ' (' . $in($sw[$k]) . ')');
+                        break;
+                    }
+                }
+            }
+        }
+
+        // advisories (cache only), "not applicable" flags applied
+        $counts = ['Critical' => 0, 'High' => 0, 'Medium' => 0, 'Low' => 0];
+        $fixed = [];
+        $fetched = '';
+        if ($version !== '' && self::supports($os)) {
+            $res = ['items' => []];
+            try {
+                $res = self::advisories($settings, $os, $version);
+            } catch (\Throwable $e) {
+                $res = ['items' => [], 'pending' => true, 'error' => $e->getMessage()];
+            }
+            $fetched = (string) ($res['fetched'] ?? '');
+            if (! empty($res['pending'])) {
+                $add(3, 'Advisories not fetched yet' . (! empty($res['error']) ? ' (' . $res['error'] . ')' : '') . ' (Settings > Refresh advisories now)');
+            }
+            $dev = (string) ($d['device_id'] ?? '');
+            foreach ($res['items'] as $item) {
+                if (isset($na['global'][$item['id']]) || isset($na['local'][$dev][$item['id']])) {
+                    continue;
+                }
+                if (isset($counts[$item['sir']])) {
+                    $counts[$item['sir']]++;
+                }
+                if (in_array($item['sir'], ['Critical', 'High'], true)) {
+                    foreach ($item['fixed'] as $f) {
+                        $fixed[$f] = true;
+                    }
+                }
+            }
+            if ($counts['Critical'] + $counts['High'] > 0) {
+                $add(2, sprintf('%d critical and %d high advisories applicable to %s', $counts['Critical'], $counts['High'], $version)
+                    . ($fixed ? ' - first fixed in: ' . implode(', ', array_slice(array_keys($fixed), 0, 6)) : ''));
+            } elseif ($counts['Medium'] > 0) {
+                $add(5, sprintf('%d medium advisories applicable', $counts['Medium']));
+            }
+        }
+
+        // key date for sorting: earliest end of security / LDoS (hardware or train)
+        $dates = array_filter([$hw['d2'] ?? '', $hw['d3'] ?? '', $sw['d2'] ?? '', $sw['d3'] ?? ''], fn ($x) => $x !== '');
+        sort($dates);
+        $key = $dates[0] ?? '';
+        usort($reasons, fn ($a, $b) => $a['rank'] <=> $b['rank']);
+
+        return [
+            'device_id' => $d['device_id'] ?? null,
+            'name' => (string) (($d['sysName'] ?? '') ?: ($d['hostname'] ?? '')),
+            'hostname' => (string) ($d['hostname'] ?? ''),
+            'groups' => array_values((array) ($d['groups'] ?? [])),
+            'os' => $os,
+            'hardware' => (string) ($d['hardware'] ?? ''),
+            'version' => $version,
+            'train' => $train,
+            'hw' => $hw,
+            'sw' => $sw,
+            'counts' => $counts,
+            'fixed' => array_slice(array_keys($fixed), 0, 6),
+            'fetched' => $fetched,
+            'rank' => $rank,
+            'reasons' => $reasons,
+            'key_date' => $key,
+            'key_in' => $key !== '' ? $in($key) : '',
+        ];
+    }
+
+    /**
+     * Report rows for all devices, most urgent first.
+     *
+     * @param  iterable  $devices  arrays (see reportRow)
+     */
+    public static function report(array $settings, iterable $devices): array
+    {
+        $months = self::reportMonths($settings);
+        $na = self::naFlags($settings);
+        $rows = [];
+        foreach ($devices as $d) {
+            if (self::supports((string) ($d['os'] ?? ''))) {
+                $rows[] = self::reportRow($settings, (array) $d, $na, $months);
+            }
+        }
+        usort($rows, function ($a, $b) {
+            return [$a['rank'], $a['key_date'] === '' ? '9999' : $a['key_date'], -$a['counts']['Critical'], -$a['counts']['High'], strtolower($a['name'])]
+                <=> [$b['rank'], $b['key_date'] === '' ? '9999' : $b['key_date'], -$b['counts']['Critical'], -$b['counts']['High'], strtolower($b['name'])];
+        });
+
+        return $rows;
+    }
 }

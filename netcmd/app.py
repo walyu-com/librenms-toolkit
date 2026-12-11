@@ -1977,69 +1977,78 @@ def ipm_absence(conn, t, st):
             conn.execute("UPDATE ipm_l2 SET state='absent' WHERE id=?", (r["id"],))
 
 
-def ipm_current_l2(conn, grace2):
+def ipm_l2_candidates(conn, grace2):
     """
-    Active L2 rows of the last successful pass of their source (cli: last_seen = ok_l2 of the collector;
-    LibreNMS / trace: seen during the L2 grace delay), and the number of MACs per (device, port) among them.
+    Per MAC: the latest active sighting on each device, with the number of MACs on that port in the same
+    pass (a MAC table only shows active hosts: a MAC aged out of the last pass keeps its previous sightings
+    until they become absent). LibreNMS rows older than the L2 grace delay are ignored.
     """
     ok2 = {r["ip"]: r["ok_l2"] or "" for r in conn.execute("SELECT ip, ok_l2 FROM ipm_collectors").fetchall()}
     limit = ts_minus(grace2)
-    rows, older = [], []
-    for r in conn.execute("SELECT * FROM ipm_l2 WHERE state='active'").fetchall():
-        cur = r["last_seen"] >= ok2.get(r["device_ip"], "9") if r["src_type"] == "cli" else r["last_seen"] >= limit
-        (rows if cur else older).append(dict(r))
-    counts = {}
+    rows = [dict(r) for r in conn.execute("SELECT * FROM ipm_l2 WHERE state='active'").fetchall()]
+    by_pass, by_lnms = {}, {}
     for r in rows:
-        counts.setdefault((r["device_ip"], r["port"]), set()).add(r["mac"])
-    # MACs not seen in the last pass: their most recent sightings, with the MAC counts of that pass
-    last = {}
-    for r in older:
-        if r["last_seen"] > last.get(r["mac"], ""):
-            last[r["mac"]] = r["last_seen"]
-    older = [r for r in older if r["last_seen"] == last[r["mac"]]]
-    ocounts = {}
-    for r in older:
-        ocounts.setdefault((r["device_ip"], r["port"], r["last_seen"]), set()).add(r["mac"])
-    for r in older:
-        r["n_old"] = len(ocounts[(r["device_ip"], r["port"], r["last_seen"])])
-    return rows, {k: len(v) for k, v in counts.items()}, older
+        if r["src_type"] == "lnms":
+            by_lnms.setdefault((r["device_ip"], r["port"]), set()).add(r["mac"])
+        else:
+            by_pass.setdefault((r["device_ip"], r["port"], r["last_seen"]), set()).add(r["mac"])
+    newest = {}
+    for r in rows:
+        if r["src_type"] == "lnms" and r["last_seen"] < limit:
+            continue
+        k = (r["mac"], r["device_ip"])
+        if r["last_seen"] > newest.get(k, ""):
+            newest[k] = r["last_seen"]
+    by_mac = {}
+    for r in rows:
+        k = (r["mac"], r["device_ip"])
+        if k not in newest or r["last_seen"] != newest[k]:
+            continue
+        dev, port = r["device_ip"], r["port"]
+        if r["src_type"] == "lnms":
+            r["n"] = len(by_lnms.get((dev, port), ())) or 1
+            r["current"] = True
+        else:
+            # MACs on this port in the last pass of the device (plus this one when it aged out since)
+            r["n"] = len(by_pass.get((dev, port, ok2.get(dev, "")), set()) | {r["mac"]})
+            r["current"] = r["last_seen"] >= (limit if r["src_type"] == "trace" else ok2.get(dev, "9"))
+        by_mac.setdefault(r["mac"], []).append(r)
+    return by_mac
 
 
-def ipm_pick_location(rows, counts, prev=None):
+def ipm_pick_location(rows, prev=None):
     """
-    Location of one MAC among its current sightings: ports leading to another switch whose MAC table is
-    known (transit) are ignored, then the port with the fewest MAC addresses wins (in a switched tree, a port
-    towards the MAC carries at least the MACs of the final port). Same count: the previous location is kept,
-    then a non-trunk port. Return (row, reason).
+    Location of one MAC among its sightings (ipm_l2_candidates): ports leading to another switch whose MAC
+    table is known (transit) are ignored; a recent live trace result wins; then the port with the fewest MAC
+    addresses (in a switched tree, a port towards the MAC carries at least the MACs of the final port);
+    then the most recent sighting; same count and date: the previous location is kept. Return (row, reason).
     """
     if not rows:
         return None, ""
-    def n(r):
-        return r["n_old"] if "n_old" in r else counts.get((r["device_ip"], r["port"]), 1)
     cands = [r for r in rows if not r["transit"]] or rows
-    best_n = min(n(r) for r in cands)
-    best = [r for r in cands if n(r) == best_n]
-    keep = [r for r in best if prev and (r["device_ip"], r["port"]) == prev]
-    best.sort(key=lambda r: (0 if r["edge"] else 1, r["last_seen"]), reverse=False)
-    pick = (keep or best)[0]
+    cands = sorted(cands, key=lambda r: r["last_seen"], reverse=True)
+    cands.sort(key=lambda r: (0 if r["src_type"] == "trace" and r["current"] else 1, r["n"]))
+    top = cands[0]
+    keep = [r for r in cands if prev and (r["device_ip"], r["port"]) == prev and r["n"] == top["n"]
+            and r["last_seen"] == top["last_seen"] and r["src_type"] == top["src_type"]]
+    pick = keep[0] if keep else top
     skipped = len(rows) - len([r for r in rows if not r["transit"]])
-    reason = "fewest MAC addresses on the port: %d (seen on %d port(s)%s)" % (
-        best_n, len(rows), (", %d uplink(s) to known switches ignored" % skipped) if skipped and len(cands) < len(rows) else "")
-    if "n_old" in pick:
-        reason += ", not seen in the last pass (last seen %s)" % pick["last_seen"]
-    pick["port_macs"] = best_n
+    if pick["src_type"] == "trace" and pick["current"]:
+        reason = "live MAC Trace of %s" % pick["last_seen"]
+    else:
+        reason = "fewest MAC addresses on the port: %d (seen on %d switch(es)%s)" % (
+            pick["n"], len(rows), (", %d uplink(s) to known switches ignored" % skipped) if skipped and len(cands) < len(rows) else "")
+    if not pick["current"]:
+        reason += ", not in the last pass of this switch (last seen %s, MAC aged out or host idle)" % pick["last_seen"]
+    if pick["src_type"] == "lnms":
+        reason += ", from the LibreNMS FDB table"
+    pick["port_macs"] = pick["n"]
     return pick, reason
 
 
 def ipm_correlate(conn, t, vendors, grace2=120):
     """Per MAC: current IP, or 'IP unknown since'; location (ipm_pick_location), 'moved' when it changes; vendor."""
-    rows, counts, older = ipm_current_l2(conn, grace2)
-    by_mac, old_by_mac = {}, {}
-    for r in rows:
-        by_mac.setdefault(r["mac"], []).append(r)
-    for r in older:
-        if r["mac"] not in by_mac:
-            old_by_mac.setdefault(r["mac"], []).append(r)
+    by_mac = ipm_l2_candidates(conn, grace2)
     nbrs = {}
     for r in conn.execute("SELECT ip, detect FROM ipm_collectors").fetchall():
         try:
@@ -2050,11 +2059,11 @@ def ipm_correlate(conn, t, vendors, grace2=120):
     for r in conn.execute("SELECT mac, vrf, ip, last_seen FROM ipm_ip WHERE state='active' AND local=0 ORDER BY last_seen").fetchall():
         ips[r["mac"]] = r
     known = {r["mac"]: r for r in conn.execute("SELECT * FROM ipm_mac").fetchall()}
-    for mac in set(by_mac) | set(old_by_mac) | set(ips):
+    for mac in set(by_mac) | set(ips):
         k, ipr = known.get(mac), ips.get(mac)
         prev = (k["device"].split("|")[0], k["port"]) if k and k["device"] else None
-        cur = mac in by_mac
-        loc, reason = ipm_pick_location(by_mac.get(mac) or old_by_mac.get(mac, []), counts, prev)
+        loc, reason = ipm_pick_location(by_mac.get(mac, []), prev)
+        cur = loc is not None and loc["current"]
         if loc is not None:
             nb = nbrs.get(loc["device_ip"], {}).get(loc["port"])
             if nb:
@@ -2084,7 +2093,7 @@ def ipm_correlate(conn, t, vendors, grace2=120):
         else:
             dev = "%s|%s" % (loc["device_ip"], loc["device_name"] or "")
             port, vlan = loc["port"], loc["vlan"]
-            pmacs, nsee, lseen = loc["port_macs"], len(by_mac.get(mac) or old_by_mac.get(mac, [])), loc["last_seen"]
+            pmacs, nsee, lseen = loc["port_macs"], len(by_mac.get(mac, [])), loc["last_seen"]
             if prev and prev != (loc["device_ip"], loc["port"]) and cur:
                 old_name = (k["device"].split("|", 1) + [""])[1] or prev[0]
                 ipm_event(conn, t, "moved", mac=mac, ip=ip, vrf=vrf, device=loc["device_name"] or loc["device_ip"],

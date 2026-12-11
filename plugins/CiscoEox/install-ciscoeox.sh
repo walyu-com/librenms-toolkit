@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # install-ciscoeox.sh - installs or updates the CiscoEox local plugin for LibreNMS
 # Usage: sudo bash install-ciscoeox.sh
+# v7: lifecycle report page (Overview > Plugins > Cisco lifecycle report, /plugin/CiscoEox)
 set -euo pipefail
 
 LNMS_DIR="/opt/librenms"
@@ -580,6 +581,198 @@ TXT;
 
         return $settings;
     }
+
+    /*
+     * ------------------------------------------------------------------
+     * Lifecycle report: one row per device, urgency class, reasons.
+     * ------------------------------------------------------------------
+     */
+
+    // rank => [label, short label, color]
+    public const CLASSES = [
+        1 => ['1 - Replace', 'Replace', '#a94442'],
+        2 => ['2 - Update IOS', 'Update IOS', '#d9534f'],
+        3 => ['? - To complete', 'To complete', '#777777'],
+        4 => ['3 - Plan', 'Plan', '#f0ad4e'],
+        5 => ['4 - Watch', 'Watch', '#5bc0de'],
+        6 => ['5 - OK', 'OK', '#5cb85c'],
+    ];
+
+    public static function reportMonths(array $settings): int
+    {
+        $m = (int) ($settings['report_months'] ?? 18);
+
+        return $m > 0 && $m <= 120 ? $m : 18;
+    }
+
+    /**
+     * Months between today and a date (negative when past), one decimal.
+     */
+    protected static function monthsFrom(string $date): ?float
+    {
+        $ts = strtotime($date);
+        if ($date === '' || $ts === false) {
+            return null;
+        }
+
+        return round(($ts - strtotime(date('Y-m-d'))) / (30.44 * 86400), 1);
+    }
+
+    /**
+     * Report row of one device (array with device_id, hostname, sysName, os, hardware, version, groups).
+     * Rank: 1 replace, 2 update IOS, 3 to complete, 4 plan, 5 watch, 6 OK (the most urgent reason wins).
+     */
+    public static function reportRow(array $settings, array $d, array $na, int $months): array
+    {
+        $os = (string) ($d['os'] ?? '');
+        $version = self::normalizeVersion($d['version'] ?? '');
+        $hw = self::hardwareLifecycle($settings, $d['hardware'] ?? '');
+        $sw = self::softwareLifecycle($settings, $os, $version);
+        $today = date('Y-m-d');
+        $horizon = date('Y-m-d', strtotime('+' . $months . ' months'));
+        $rank = 6;
+        $reasons = [];
+        $add = function (int $r, string $text) use (&$rank, &$reasons) {
+            $reasons[] = ['rank' => $r, 'text' => $text];
+            $rank = min($rank, $r);
+        };
+        $in = function (string $date) {
+            $m = self::monthsFrom($date);
+
+            return $m === null ? '' : ($m < 0 ? sprintf('%.0f months ago', -$m) : sprintf('in %.0f months', $m));
+        };
+
+        // hardware: d1 End-of-Sale, d2 End of Vulnerability/Security Support, d3 Last Date of Support
+        if ($hw === null || $hw['status'] === 'todo') {
+            $add(3, 'Hardware lifecycle unknown for ' . ($d['hardware'] ?: 'this model') . ' (Settings > hardware table)');
+        } elseif ($hw['status'] === 'eol') {
+            if ($hw['d3'] !== '' && $hw['d3'] < $today) {
+                $add(1, 'Hardware past its Last Date of Support (' . $hw['d3'] . ')');
+            } elseif ($hw['d2'] !== '' && $hw['d2'] < $today) {
+                $add(1, 'Hardware past its end of security support (' . $hw['d2'] . '): no more security fixes');
+            } else {
+                foreach (['d2' => 'end of security support', 'd3' => 'Last Date of Support'] as $k => $label) {
+                    if ($hw[$k] !== '' && $hw[$k] <= $horizon) {
+                        $add(4, 'Hardware ' . $label . ' on ' . $hw[$k] . ' (' . $in($hw[$k]) . ')');
+                        break;
+                    }
+                }
+            }
+            if ($hw['d1'] !== '' && $hw['d1'] < $today) {
+                $add(5, 'Hardware End-of-Sale since ' . $hw['d1']);
+            }
+        }
+
+        // software train: d1 End of SW Maintenance, d2 End of Vulnerability/Security Support, d3 Last Date of Support
+        $train = self::trainOf($os, $version);
+        if ($version === '') {
+            $add(3, 'IOS version unknown in LibreNMS');
+        } elseif ($sw === null || $sw['status'] === 'todo') {
+            $add(3, 'IOS train ' . $train . ' lifecycle unknown (Settings > software table)');
+        } elseif ($sw['status'] === 'eol') {
+            if ($sw['d2'] !== '' && $sw['d2'] < $today) {
+                $add(2, 'IOS train ' . $sw['key'] . ' past its end of security support (' . $sw['d2'] . '): move to a supported train');
+            } elseif ($sw['d3'] !== '' && $sw['d3'] < $today) {
+                $add(2, 'IOS train ' . $sw['key'] . ' past its Last Date of Support (' . $sw['d3'] . ')');
+            } else {
+                if ($sw['d1'] !== '' && $sw['d1'] < $today) {
+                    $add(4, 'IOS train ' . $sw['key'] . ' past its end of software maintenance (' . $sw['d1'] . ')');
+                }
+                foreach (['d2' => 'end of security support', 'd3' => 'Last Date of Support'] as $k => $label) {
+                    if ($sw[$k] !== '' && $sw[$k] <= $horizon) {
+                        $add(4, 'IOS train ' . $sw['key'] . ' ' . $label . ' on ' . $sw[$k] . ' (' . $in($sw[$k]) . ')');
+                        break;
+                    }
+                }
+            }
+        }
+
+        // advisories (cache only), "not applicable" flags applied
+        $counts = ['Critical' => 0, 'High' => 0, 'Medium' => 0, 'Low' => 0];
+        $fixed = [];
+        $fetched = '';
+        if ($version !== '' && self::supports($os)) {
+            $res = ['items' => []];
+            try {
+                $res = self::advisories($settings, $os, $version);
+            } catch (\Throwable $e) {
+                $res = ['items' => [], 'pending' => true, 'error' => $e->getMessage()];
+            }
+            $fetched = (string) ($res['fetched'] ?? '');
+            if (! empty($res['pending'])) {
+                $add(3, 'Advisories not fetched yet' . (! empty($res['error']) ? ' (' . $res['error'] . ')' : '') . ' (Settings > Refresh advisories now)');
+            }
+            $dev = (string) ($d['device_id'] ?? '');
+            foreach ($res['items'] as $item) {
+                if (isset($na['global'][$item['id']]) || isset($na['local'][$dev][$item['id']])) {
+                    continue;
+                }
+                if (isset($counts[$item['sir']])) {
+                    $counts[$item['sir']]++;
+                }
+                if (in_array($item['sir'], ['Critical', 'High'], true)) {
+                    foreach ($item['fixed'] as $f) {
+                        $fixed[$f] = true;
+                    }
+                }
+            }
+            if ($counts['Critical'] + $counts['High'] > 0) {
+                $add(2, sprintf('%d critical and %d high advisories applicable to %s', $counts['Critical'], $counts['High'], $version)
+                    . ($fixed ? ' - first fixed in: ' . implode(', ', array_slice(array_keys($fixed), 0, 6)) : ''));
+            } elseif ($counts['Medium'] > 0) {
+                $add(5, sprintf('%d medium advisories applicable', $counts['Medium']));
+            }
+        }
+
+        // key date for sorting: earliest end of security / LDoS (hardware or train)
+        $dates = array_filter([$hw['d2'] ?? '', $hw['d3'] ?? '', $sw['d2'] ?? '', $sw['d3'] ?? ''], fn ($x) => $x !== '');
+        sort($dates);
+        $key = $dates[0] ?? '';
+        usort($reasons, fn ($a, $b) => $a['rank'] <=> $b['rank']);
+
+        return [
+            'device_id' => $d['device_id'] ?? null,
+            'name' => (string) (($d['sysName'] ?? '') ?: ($d['hostname'] ?? '')),
+            'hostname' => (string) ($d['hostname'] ?? ''),
+            'groups' => array_values((array) ($d['groups'] ?? [])),
+            'os' => $os,
+            'hardware' => (string) ($d['hardware'] ?? ''),
+            'version' => $version,
+            'train' => $train,
+            'hw' => $hw,
+            'sw' => $sw,
+            'counts' => $counts,
+            'fixed' => array_slice(array_keys($fixed), 0, 6),
+            'fetched' => $fetched,
+            'rank' => $rank,
+            'reasons' => $reasons,
+            'key_date' => $key,
+            'key_in' => $key !== '' ? $in($key) : '',
+        ];
+    }
+
+    /**
+     * Report rows for all devices, most urgent first.
+     *
+     * @param  iterable  $devices  arrays (see reportRow)
+     */
+    public static function report(array $settings, iterable $devices): array
+    {
+        $months = self::reportMonths($settings);
+        $na = self::naFlags($settings);
+        $rows = [];
+        foreach ($devices as $d) {
+            if (self::supports((string) ($d['os'] ?? ''))) {
+                $rows[] = self::reportRow($settings, (array) $d, $na, $months);
+            }
+        }
+        usort($rows, function ($a, $b) {
+            return [$a['rank'], $a['key_date'] === '' ? '9999' : $a['key_date'], -$a['counts']['Critical'], -$a['counts']['High'], strtolower($a['name'])]
+                <=> [$b['rank'], $b['key_date'] === '' ? '9999' : $b['key_date'], -$b['counts']['Critical'], -$b['counts']['High'], strtolower($b['name'])];
+        });
+
+        return $rows;
+    }
 }
 EOF_CISCOEOX_0
 cat > "${PLUGIN_DIR}/DeviceOverview.php" <<'EOF_CISCOEOX_1'
@@ -828,6 +1021,7 @@ class Settings extends SettingsHook
             'ui_client_id' => (string) ($settings['client_id'] ?? ''),
             'ui_client_secret' => (string) ($settings['client_secret'] ?? ''),
             'ui_cache_hours' => (string) ($settings['cache_hours'] ?? '72'),
+            'ui_report_months' => (string) Eox::reportMonths($settings),
             'ui_refresh_report' => $refreshReport,
             'ui_last_run' => Eox::lastRun(),
             'ui_hw_rows' => $hwRows,
@@ -1024,6 +1218,11 @@ cat > "${PLUGIN_DIR}/resources/views/settings.blade.php" <<'EOF_CISCOEOX_4'
                 <td>Cache (hours)</td>
                 <td><input type="number" min="1" class="form-control" name="settings[cache_hours]" value="{{ $ui_cache_hours }}"></td>
             </tr>
+            <tr>
+                <td>Report: planning horizon (months)</td>
+                <td><input type="number" min="1" max="120" class="form-control" name="settings[report_months]" value="{{ $ui_report_months }}">
+                    <span style="color:#777777">Lifecycle report (Overview &gt; Plugins &gt; Cisco lifecycle report): end of security support or Last Date of Support within this delay = class "Plan". Default 18.</span></td>
+            </tr>
         </table>
 
         <h5 style="margin-top:20px">
@@ -1200,13 +1399,295 @@ foreach ($report['details'] as $line) {
 }
 exit($report['failed'] > 0 ? 1 : 0);
 EOF_CISCOEOX_5
+cat > "${PLUGIN_DIR}/Page.php" <<'EOF_CISCOEOX_6'
+<?php
 
+/*
+ * CiscoEox - LibreNMS local plugin
+ * Lifecycle report page (/plugin/CiscoEox): one line per Cisco device with hardware and IOS
+ * lifecycle dates and applicable advisories, sorted by urgency of update or replacement.
+ */
+
+namespace App\Plugins\CiscoEox;
+
+use App\Models\User;
+use App\Plugins\CiscoEox\Lib\Eox;
+use App\Plugins\Hooks\PageHook;
+
+class Page extends PageHook
+{
+    // view: resources/views/page.blade.php (default name)
+
+    public function authorize(User $user): bool
+    {
+        return $user->can('global-read');
+    }
+
+    public function data(array $settings = []): array
+    {
+        $devices = \App\Models\Device::query()
+            ->with('groups:id,name')
+            ->where('disabled', 0)
+            ->whereIn('os', array_keys(Eox::OS_MAP))
+            ->get(['device_id', 'hostname', 'sysName', 'os', 'hardware', 'version'])
+            ->map(fn ($d) => [
+                'device_id' => $d->device_id,
+                'hostname' => $d->hostname,
+                'sysName' => $d->sysName,
+                'os' => $d->os,
+                'hardware' => $d->hardware,
+                'version' => $d->version,
+                'groups' => $d->groups->pluck('name')->all(),
+            ])
+            ->all();
+
+        $rows = Eox::report($settings, $devices);
+        $summary = array_fill_keys(array_keys(Eox::CLASSES), 0);
+        $groups = [];
+        $models = [];
+        foreach ($rows as $r) {
+            $summary[$r['rank']]++;
+            foreach ($r['groups'] as $g) {
+                $groups[$g] = true;
+            }
+            $models[$r['hardware'] ?: '-'] = true;
+        }
+        ksort($groups);
+        ksort($models);
+        $user = auth()->user();
+
+        return [
+            'title' => 'Cisco lifecycle report',
+            'eox_rows' => $rows,
+            'eox_summary' => $summary,
+            'eox_classes' => Eox::CLASSES,
+            'eox_groups' => array_keys($groups),
+            'eox_models' => array_keys($models),
+            'eox_months' => Eox::reportMonths($settings),
+            'eox_last_run' => Eox::lastRun(),
+            'eox_is_admin' => $user !== null && $user->can('admin'),
+            'eox_generated' => date('Y-m-d H:i'),
+        ];
+    }
+}
+EOF_CISCOEOX_6
+cat > "${PLUGIN_DIR}/Menu.php" <<'EOF_CISCOEOX_7'
+<?php
+
+/*
+ * CiscoEox - LibreNMS local plugin
+ * Entry "Cisco lifecycle report" in Overview > Plugins.
+ */
+
+namespace App\Plugins\CiscoEox;
+
+use App\Models\User;
+use App\Plugins\Hooks\MenuEntryHook;
+
+class Menu extends MenuEntryHook
+{
+    // view: resources/views/menu.blade.php (default name)
+
+    public function authorize(User $user): bool
+    {
+        return $user->can('global-read');
+    }
+
+    public function data(array $settings = []): array
+    {
+        return ['url' => url('plugin/CiscoEox')];
+    }
+}
+EOF_CISCOEOX_7
+cat > "${PLUGIN_DIR}/resources/views/page.blade.php" <<'EOF_CISCOEOX_8'
+@php
+    $statusColor = ['past' => '#d9534f', 'soon' => '#f0ad4e', 'ok' => '#5cb85c', 'unknown' => '#999999'];
+    $badge = function ($date) use ($statusColor) {
+        if ($date === null || $date === '') {
+            return '<span style="color:#999999">-</span>';
+        }
+        $s = \App\Plugins\CiscoEox\Lib\Eox::dateStatus($date);
+        return '<span style="color:#fff;background:' . $statusColor[$s] . ';padding:1px 5px;border-radius:3px;white-space:nowrap">' . e($date) . '</span>';
+    };
+    $lc = function ($row, $k) {
+        if ($row === null) {
+            return null;
+        }
+        return $row['status'] === 'none' ? 'none' : ($row['status'] === 'todo' ? 'todo' : $row[$k]);
+    };
+    $cell = function ($v) use ($badge) {
+        if ($v === 'none') {
+            return '<span style="color:#5cb85c" title="No EoL announced (checked)">none</span>';
+        }
+        if ($v === 'todo' || $v === null) {
+            return '<span style="color:#999999" title="Lifecycle to complete in the CiscoEox settings">?</span>';
+        }
+        return $badge($v);
+    };
+    $csv = [];
+    foreach ($eox_rows as $r) {
+        $csv[] = [
+            $eox_classes[$r['rank']][0], $r['name'], $r['hostname'], implode(' / ', $r['groups']), $r['hardware'], $r['os'], $r['version'], $r['train'],
+            $r['hw']['d1'] ?? '', $r['hw']['d2'] ?? '', $r['hw']['d3'] ?? '', $r['sw']['d1'] ?? '', $r['sw']['d2'] ?? '', $r['sw']['d3'] ?? '',
+            $r['counts']['Critical'], $r['counts']['High'], $r['counts']['Medium'], implode(' ', $r['fixed']),
+            implode(' | ', array_map(fn ($x) => $x['text'], $r['reasons'])),
+        ];
+    }
+@endphp
+<style>
+    #eox-report .eox-chip { display:inline-block; margin:0 6px 6px 0; padding:4px 10px; border-radius:12px; color:#fff; cursor:pointer; font-weight:600; }
+    #eox-report .eox-chip.off { opacity:.35; }
+    #eox-report table td, #eox-report table th { vertical-align:top; font-size:12px; }
+    #eox-report .eox-reasons { margin:0; padding-left:14px; }
+    #eox-report .eox-reasons li { margin:0; }
+    @media print {
+        .navbar, #eox-tools, footer, .eox-noprint { display:none !important; }
+        #eox-report table td, #eox-report table th { font-size:9px; padding:2px !important; }
+        #eox-report .eox-chip { color:#000 !important; border:1px solid #000; }
+    }
+</style>
+<div id="eox-report" style="margin:15px;">
+    <h4 style="margin-bottom:4px">Cisco lifecycle report <small>{{ count($eox_rows) }} device(s) - generated {{ $eox_generated }}</small></h4>
+    <div style="color:#777777;margin-bottom:8px">
+        Classes: hardware past its Last Date of Support or end of security support = Replace;
+        critical / high advisories applicable, or IOS train past its end of security support = Update IOS;
+        missing lifecycle data or advisories not fetched = To complete;
+        end of security support or LDoS within {{ $eox_months }} months, or train past its end of software maintenance = Plan;
+        End-of-Sale passed or medium advisories only = Watch. The most urgent reason gives the class; all reasons are listed.
+        Advisories: cache of {{ $eox_last_run['date'] ?? 'never' }}{{ isset($eox_last_run['failed']) && $eox_last_run['failed'] ? ' (' . $eox_last_run['failed'] . ' failed)' : '' }};
+        "not applicable" flags of the device pages are applied.
+    </div>
+
+    <div>
+        @foreach($eox_classes as $rank => $c)
+            <span class="eox-chip" data-rank="{{ $rank }}" style="background:{{ $c[2] }}" title="Show / hide this class">{{ $c[0] }}: {{ $eox_summary[$rank] }}</span>
+        @endforeach
+    </div>
+
+    <div id="eox-tools" class="form-inline" style="margin:6px 0 10px">
+        <input type="text" id="eox-q" class="form-control input-sm" placeholder="Filter: name, model, version, reason" style="width:260px">
+        <select id="eox-group" class="form-control input-sm"><option value="">All groups</option>
+            @foreach($eox_groups as $g)<option value="{{ $g }}">{{ $g }}</option>@endforeach</select>
+        <select id="eox-os" class="form-control input-sm"><option value="">All OS</option>
+            @foreach(['ios', 'iosxe', 'nxos', 'asa'] as $o)<option value="{{ $o }}">{{ $o }}</option>@endforeach</select>
+        <select id="eox-model" class="form-control input-sm"><option value="">All models</option>
+            @foreach($eox_models as $m)<option value="{{ $m }}">{{ $m }}</option>@endforeach</select>
+        <span id="eox-count" style="margin:0 8px;color:#777777"></span>
+        <button type="button" class="btn btn-default btn-sm" id="eox-csv">CSV</button>
+        <button type="button" class="btn btn-default btn-sm" onclick="window.print()">Print / PDF</button>
+        @if($eox_is_admin)
+            <a class="btn btn-default btn-sm" href="{{ url('plugin/settings/CiscoEox') }}">Lifecycle tables (settings)</a>
+        @endif
+    </div>
+
+    <table class="table table-condensed table-hover table-bordered" id="eox-table">
+        <thead>
+        <tr>
+            <th rowspan="2">Class</th><th rowspan="2">Device</th><th rowspan="2">Model</th><th rowspan="2">Version</th>
+            <th colspan="3" style="text-align:center">Hardware</th>
+            <th colspan="4" style="text-align:center">IOS train</th>
+            <th colspan="2" style="text-align:center">Advisories</th>
+            <th rowspan="2">Reasons</th>
+        </tr>
+        <tr>
+            <th>End-of-Sale</th><th>End of security</th><th>Last support</th>
+            <th>Train</th><th>End of maint.</th><th>End of security</th><th>Last support</th>
+            <th title="Applicable advisories: critical / high / medium">C / H / M</th><th>First fixed</th>
+        </tr>
+        </thead>
+        <tbody>
+        @forelse($eox_rows as $r)
+            @php $c = $eox_classes[$r['rank']]; @endphp
+            <tr data-rank="{{ $r['rank'] }}" data-os="{{ $r['os'] }}" data-model="{{ $r['hardware'] ?: '-' }}"
+                data-groups="|{{ implode('|', $r['groups']) }}|"
+                data-k="{{ strtolower($r['name'] . ' ' . $r['hostname'] . ' ' . $r['hardware'] . ' ' . $r['version'] . ' ' . implode(' ', array_map(fn ($x) => $x['text'], $r['reasons']))) }}">
+                <td style="white-space:nowrap"><span style="color:#fff;background:{{ $c[2] }};padding:1px 6px;border-radius:3px">{{ $c[0] }}</span>
+                    @if($r['key_in'])<div style="color:#777777;font-size:11px">{{ $r['key_in'] }}</div>@endif</td>
+                <td><a href="{{ url('device/' . $r['device_id']) }}">{{ $r['name'] }}</a>
+                    <div style="color:#777777;font-size:11px">{{ $r['hostname'] }}@if($r['groups']) - {{ implode(', ', $r['groups']) }}@endif</div></td>
+                <td>{{ $r['hardware'] }}</td>
+                <td style="white-space:nowrap">{{ $r['os'] }} {{ $r['version'] }}</td>
+                <td>{!! $cell($lc($r['hw'], 'd1')) !!}</td>
+                <td>{!! $cell($lc($r['hw'], 'd2')) !!}</td>
+                <td>{!! $cell($lc($r['hw'], 'd3')) !!}</td>
+                <td>{{ $r['sw']['key'] ?? $r['train'] }}</td>
+                <td>{!! $cell($lc($r['sw'], 'd1')) !!}</td>
+                <td>{!! $cell($lc($r['sw'], 'd2')) !!}</td>
+                <td>{!! $cell($lc($r['sw'], 'd3')) !!}</td>
+                <td style="white-space:nowrap">
+                    <span style="color:{{ $r['counts']['Critical'] ? '#a94442' : '#999999' }};font-weight:600">{{ $r['counts']['Critical'] }}</span> /
+                    <span style="color:{{ $r['counts']['High'] ? '#d9534f' : '#999999' }};font-weight:600">{{ $r['counts']['High'] }}</span> /
+                    <span style="color:{{ $r['counts']['Medium'] ? '#f0ad4e' : '#999999' }}">{{ $r['counts']['Medium'] }}</span>
+                </td>
+                <td style="font-size:11px">{{ implode(', ', $r['fixed']) }}</td>
+                <td><ul class="eox-reasons">
+                    @forelse($r['reasons'] as $x)
+                        <li style="color:{{ $eox_classes[$x['rank']][2] }}">{{ $x['text'] }}</li>
+                    @empty
+                        <li style="color:#5cb85c">Nothing to report</li>
+                    @endforelse
+                </ul></td>
+            </tr>
+        @empty
+            <tr><td colspan="14" style="color:#777777">No Cisco device (ios, iosxe, nxos, asa) in LibreNMS.</td></tr>
+        @endforelse
+        </tbody>
+    </table>
+    <div style="color:#777777">Date colors: red = passed, orange = within 12 months, green = later. "none" = no End-of-Life announced (checked), "?" = to complete in the CiscoEox settings.</div>
+</div>
+<script>
+(function () {
+    const rows = [...document.querySelectorAll('#eox-table tbody tr[data-rank]')];
+    const chips = [...document.querySelectorAll('#eox-report .eox-chip')];
+    const q = document.getElementById('eox-q'), grp = document.getElementById('eox-group'),
+        os = document.getElementById('eox-os'), model = document.getElementById('eox-model'), cnt = document.getElementById('eox-count');
+    const hidden = new Set();
+    function apply() {
+        const t = q.value.toLowerCase(), g = grp.value, o = os.value, m = model.value;
+        let n = 0;
+        rows.forEach(r => {
+            const ok = !hidden.has(r.dataset.rank) && r.dataset.k.includes(t) && (!g || r.dataset.groups.includes('|' + g + '|'))
+                && (!o || r.dataset.os === o) && (!m || r.dataset.model === m);
+            r.style.display = ok ? '' : 'none';
+            if (ok) n++;
+        });
+        cnt.textContent = n + ' shown';
+    }
+    chips.forEach(c => c.addEventListener('click', () => {
+        const k = c.dataset.rank;
+        hidden.has(k) ? hidden.delete(k) : hidden.add(k);
+        c.classList.toggle('off', hidden.has(k));
+        apply();
+    }));
+    [q, grp, os, model].forEach(e => e.addEventListener('input', apply));
+    apply();
+    const data = @json($csv);
+    const head = ['Class', 'Device', 'Hostname', 'Groups', 'Model', 'OS', 'Version', 'Train', 'HW End-of-Sale', 'HW End of security support',
+        'HW Last Date of Support', 'Train End of SW maintenance', 'Train End of security support', 'Train Last Date of Support',
+        'Critical', 'High', 'Medium', 'First fixed', 'Reasons'];
+    document.getElementById('eox-csv').addEventListener('click', () => {
+        const visible = new Set(rows.map((r, i) => r.style.display === 'none' ? -1 : i));
+        const esc = v => { v = String(v ?? ''); return /[";\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+        const lines = [head.map(esc).join(';')].concat(data.filter((x, i) => visible.has(i)).map(x => x.map(esc).join(';')));
+        const blob = new Blob(['﻿' + lines.join('\r\n')], {type: 'text/csv;charset=utf-8'});
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'cisco-lifecycle-' + new Date().toISOString().slice(0, 10) + '.csv';
+        a.click();
+        URL.revokeObjectURL(a.href);
+    });
+})();
+</script>
+EOF_CISCOEOX_8
+cat > "${PLUGIN_DIR}/resources/views/menu.blade.php" <<'EOF_CISCOEOX_9'
+<a href="{{ $url }}"><i class="fa fa-shield fa-fw fa-lg" aria-hidden="true"></i> Cisco lifecycle report</a>
+EOF_CISCOEOX_9
 chown -R librenms:librenms "${PLUGIN_DIR}"
 find "${PLUGIN_DIR}" -type d -exec chmod 755 {} +
 find "${PLUGIN_DIR}" -type f -exec chmod 644 {} +
 
 # syntax check of the PHP files
-for f in "${PLUGIN_DIR}/Lib/Eox.php" "${PLUGIN_DIR}/DeviceOverview.php" "${PLUGIN_DIR}/Settings.php" "${PLUGIN_DIR}/bin/refresh.php"; do
+for f in "${PLUGIN_DIR}/Lib/Eox.php" "${PLUGIN_DIR}/DeviceOverview.php" "${PLUGIN_DIR}/Settings.php" "${PLUGIN_DIR}/Page.php" "${PLUGIN_DIR}/Menu.php" "${PLUGIN_DIR}/bin/refresh.php"; do
     php -l "$f" >/dev/null || { echo "ERROR: syntax error in $f"; exit 1; }
 done
 

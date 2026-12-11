@@ -22,6 +22,11 @@
                 <td>Cache (hours)</td>
                 <td><input type="number" min="1" class="form-control" name="settings[cache_hours]" value="{{ $ui_cache_hours }}"></td>
             </tr>
+            <tr>
+                <td>Report: planning horizon (months)</td>
+                <td><input type="number" min="1" max="120" class="form-control" name="settings[report_months]" value="{{ $ui_report_months }}">
+                    <span style="color:#777777">Lifecycle report (Overview &gt; Plugins &gt; Cisco lifecycle report): end of security support or Last Date of Support within this delay = class "Plan". Default 18.</span></td>
+            </tr>
         </table>
 
         <h5 style="margin-top:20px">

@@ -125,6 +125,7 @@ class Settings extends SettingsHook
             'ui_client_id' => (string) ($settings['client_id'] ?? ''),
             'ui_client_secret' => (string) ($settings['client_secret'] ?? ''),
             'ui_cache_hours' => (string) ($settings['cache_hours'] ?? '72'),
+            'ui_report_months' => (string) Eox::reportMonths($settings),
             'ui_refresh_report' => $refreshReport,
             'ui_last_run' => Eox::lastRun(),
             'ui_hw_rows' => $hwRows,

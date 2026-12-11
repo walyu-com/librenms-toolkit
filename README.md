@@ -7,7 +7,7 @@ Companion tools for a [LibreNMS](https://www.librenms.org/) server managing Cisc
 | Component | Type | Purpose |
 |---|---|---|
 | [NetCmd](netcmd/) | Standalone web app (Python, port 8090) | Send the same CLI commands to many Cisco devices (SSH / Telnet), with per-device history and outputs; MAC Trace (locate the switch port of a MAC address); IP-MAC history (which MAC used an IP address, and where, at any date) |
-| [CiscoEox](plugins/CiscoEox/) | LibreNMS local plugin | Cisco PSIRT advisories (openVuln API) and hardware / software End-of-Life dates on each device page |
+| [CiscoEox](plugins/CiscoEox/) | LibreNMS local plugin | Cisco PSIRT advisories (openVuln API) and hardware / software End-of-Life dates on each device page; lifecycle report of all Cisco devices sorted by urgency of update or replacement |
 | [Comment](plugins/Comment/) | LibreNMS local plugin | Device notes with Markdown, simple HTML, line breaks, inline editor and a common first line |
 | [Netcmd](plugins/Netcmd/) | LibreNMS local plugin | Menu entry and device page links to NetCmd (new run, MAC trace, history) |
 
@@ -94,11 +94,13 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
     over SSH (exec, no shell menu).
   - L2: `show mac address-table` (fallback `show mac-address-table`), with the port and VLAN; CDP /
     LLDP neighbors and `show etherchannel summary` once a day.
-- Location of a MAC: among the ports where it is seen in the last pass, the ports leading to another
-  switch are ignored (CDP / LLDP neighbor that is an L2 collector or a LibreNMS FDB device, or a
-  Cisco switch / router announced by CDP; Port-channels through their members), then the port with
-  the fewest MAC addresses wins (in a switched tree, a port towards the MAC carries at least the MACs
-  of the final port). A trunk towards a host (VMware ESXi, access point, IP phone) stays a possible
+- Location of a MAC: for each switch, its latest sighting (a MAC table only shows active hosts: a
+  MAC aged out of the last pass keeps its previous sightings until they become absent; LibreNMS FDB
+  rows older than the L2 absence delay are ignored). Ports leading to another switch are ignored
+  (CDP / LLDP neighbor that is an L2 collector or a LibreNMS FDB device, or a Cisco switch / router
+  announced by CDP; Port-channels through their members); a recent live MAC Trace result wins; then
+  the port with the fewest MAC addresses in the last pass of its switch (in a switched tree, a port
+  towards the MAC carries at least the MACs of the final port), then the most recent sighting. A trunk towards a host (VMware ESXi, access point, IP phone) stays a possible
   location. The search page lists every port where the MAC is seen, with its MAC count and role.
   - Default commands in Settings, every command can be replaced per device.
 - Account: the Oxidized account by default (read from the Oxidized configuration at each pass, SSH
@@ -153,6 +155,17 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
   EoX API requires a Smart Net Total Care or PSS contract and is not used.
 - Device pages read a cache only; the cache is refreshed every 6 hours by
   `/etc/cron.d/librenms-ciscoeox` (`bin/refresh.php`) or by the "Refresh advisories now" button.
+- Lifecycle report (v7, Overview > Plugins > Cisco lifecycle report, `/plugin/CiscoEox`, role
+  `global-read` or `admin`): one line per Cisco device with model, version, hardware and release
+  train dates, applicable critical / high / medium advisories (not applicable flags applied) and
+  their first fixed releases, sorted by urgency class, then by the earliest end of security support
+  or Last Date of Support:
+  1 Replace (hardware past its Last Date of Support or end of security support), 2 Update IOS
+  (critical / high advisories applicable, or train past its end of security support), ? To complete
+  (lifecycle data missing, advisories not fetched), 3 Plan (end of security support or Last Date of
+  Support within the planning horizon, default 18 months, or train past its end of software
+  maintenance), 4 Watch (End-of-Sale passed, medium advisories only), 5 OK. Every reason is listed.
+  Filters by class, group, OS, model and text; CSV export (visible lines) and print / PDF.
 
 ## Comment
 
