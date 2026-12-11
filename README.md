@@ -106,7 +106,7 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
 - Collectors follow the LibreNMS device list (checked every 15 minutes, database `devices`): a new
   device of the OS filter becomes a collector automatically (L2, plus L3 when LibreNMS has ARP entries
   on more than one of its interfaces; the L3 role is added later when the device starts routing, until
-  an administrator sets the roles), a new pfSense too when chosen in Settings (off by default); a device
+  an administrator sets the roles), a new pfSense too (L3; option in Settings, on by default); a device
   removed or disabled in LibreNMS disables its collector (its data becomes absent after the absence
   delay, history kept) and a device back enables it again; name, OS and IP are updated. A collector
   removed by an administrator is never added back automatically. Every change is an event

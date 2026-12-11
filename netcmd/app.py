@@ -341,7 +341,7 @@ DEFAULT_SETTINGS = {
     "ipm_detect_hours": "24",     # VRF list refresh
     "ipm_nbr_hours": "24",        # CDP / LLDP neighbor ports refresh
     "ipm_auto_cisco": "1",        # new LibreNMS devices of the OS filter become collectors automatically
-    "ipm_auto_pfsense": "0",      # new pfSense devices become L3 collectors automatically
+    "ipm_auto_pfsense": "1",      # new pfSense devices become L3 collectors automatically
     "ipm_sync_minutes": "15",     # comparison of the collectors with the LibreNMS device list
     "ipm_ignored": "[]",          # LibreNMS device ids removed by an administrator: never added back automatically
     "ipm_sync_last": "",
