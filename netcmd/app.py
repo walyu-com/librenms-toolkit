@@ -15,6 +15,7 @@ IP-MAC      : (v19) periodic collection of ARP tables (all VRFs) and MAC tables 
 Access      : LibreNMS accounts (admin: full access, global-read: read only).
 """
 
+import collections
 import csv
 import io
 import ipaddress
@@ -294,6 +295,9 @@ def db_init():
         if "transit" not in l2cols:  # port leading to another switch whose MAC table is collected
             conn.execute("ALTER TABLE ipm_l2 ADD COLUMN transit INTEGER NOT NULL DEFAULT 0")
         ccols = [r[1] for r in conn.execute("PRAGMA table_info(ipm_collectors)").fetchall()]
+        if "auto_roles" not in ccols:  # roles chosen automatically (re-evaluated until an administrator sets them)
+            conn.execute("ALTER TABLE ipm_collectors ADD COLUMN auto_roles INTEGER NOT NULL DEFAULT 0")
+            conn.execute("ALTER TABLE ipm_collectors ADD COLUMN sync_note TEXT")
         if "out_l3" not in ccols:  # full transcript of the last pass, per role (older passes: data in the tables)
             conn.execute("ALTER TABLE ipm_collectors ADD COLUMN out_l3 TEXT")
             conn.execute("ALTER TABLE ipm_collectors ADD COLUMN out_l2 TEXT")
@@ -336,8 +340,13 @@ DEFAULT_SETTINGS = {
     "ipm_vrf_fallback": "show ip vrf brief",
     "ipm_detect_hours": "24",     # VRF list refresh
     "ipm_nbr_hours": "24",        # CDP / LLDP neighbor ports refresh
+    "ipm_auto_cisco": "1",        # new LibreNMS devices of the OS filter become collectors automatically
+    "ipm_auto_pfsense": "0",      # new pfSense devices become L3 collectors automatically
+    "ipm_sync_minutes": "15",     # comparison of the collectors with the LibreNMS device list
+    "ipm_ignored": "[]",          # LibreNMS device ids removed by an administrator: never added back automatically
+    "ipm_sync_last": "",
     "ipm_refresh_req": "", "ipm_refresh_done": "", "ipm_lnms_last": "", "ipm_lnms_ok": "",
-    "ipm_lnms_error": "", "ipm_lnms_count": "", "ipm_last_purge": "",
+    "ipm_lnms_error": "", "ipm_lnms_count": "", "ipm_last_purge": "", "ipm_sync_error": "",
 }
 
 LOGO_TYPES = {
@@ -1962,17 +1971,23 @@ def ipm_apply_l2(conn, sightings, t, src_type, local_macs, skip_devices=(), grac
 def ipm_absence(conn, t, st):
     """Episodes not seen during the grace delay while their source was collected successfully -> absent."""
     grace3, grace2 = ipm_grace(st)
-    ok3 = {r["ip"]: r["ok_l3"] or "" for r in conn.execute("SELECT ip, ok_l3 FROM ipm_collectors").fetchall()}
-    ok2 = {r["ip"]: r["ok_l2"] or "" for r in conn.execute("SELECT ip, ok_l2 FROM ipm_collectors").fetchall()}
-    lnms_ok = get_setting_db(conn, "ipm_lnms_ok")
+    # collector removed, disabled or without the role any more: nothing will refresh its rows, they become
+    # absent after the grace delay unless another source sees them ('9' = checked)
+    ok3 = {r["ip"]: r["ok_l3"] or "" for r in conn.execute(
+        "SELECT ip, ok_l3 FROM ipm_collectors WHERE enabled=1 AND role_l3=1").fetchall()}
+    ok2 = {r["ip"]: r["ok_l2"] or "" for r in conn.execute(
+        "SELECT ip, ok_l2 FROM ipm_collectors WHERE enabled=1 AND role_l2=1").fetchall()}
+    ok3 = collections.defaultdict(lambda: "9", ok3)
+    ok2 = collections.defaultdict(lambda: "9", ok2)
+    lnms_ok = get_setting_db(conn, "ipm_lnms_ok") if st.get("ipm_lnms_import") == "1" else "9"
     for r in conn.execute("SELECT * FROM ipm_ip WHERE state='active' AND last_seen<?", (ts_minus(grace3),)).fetchall():
-        ok = lnms_ok if r["src_type"] == "lnms" else ("9" if r["src_type"] == "trace" else ok3.get(r["src_ip"], ""))
+        ok = lnms_ok if r["src_type"] == "lnms" else ("9" if r["src_type"] == "trace" else ok3[r["src_ip"] or ""])
         if ok > r["last_seen"]:
             conn.execute("UPDATE ipm_ip SET state='absent' WHERE id=?", (r["id"],))
             ipm_event(conn, t, "absent", vrf=r["vrf"], ip=r["ip"], mac=r["mac"], device=r["src_name"], source=r["src_type"],
                       detail="last seen %s" % r["last_seen"])
     for r in conn.execute("SELECT * FROM ipm_l2 WHERE state='active' AND last_seen<?", (ts_minus(grace2),)).fetchall():
-        ok = lnms_ok if r["src_type"] == "lnms" else ("9" if r["src_type"] == "trace" else ok2.get(r["device_ip"], ""))
+        ok = lnms_ok if r["src_type"] == "lnms" else ("9" if r["src_type"] == "trace" else ok2[r["device_ip"]])
         if ok > r["last_seen"]:
             conn.execute("UPDATE ipm_l2 SET state='absent' WHERE id=?", (r["id"],))
 
@@ -2144,7 +2159,7 @@ def ipm_min_seconds(cols=None):
 def load_collectors(only_enabled=True):
     with db() as conn:
         rows = conn.execute("SELECT ip, device_id, name, os, kind, role_l3, role_l2, cred_id, port, transport, enabled, ovr, detect, "
-                            "last_l3, ok_l3, err_l3, last_l2, ok_l2, err_l2, refresh, created, updated FROM ipm_collectors" +
+                            "last_l3, ok_l3, err_l3, last_l2, ok_l2, err_l2, refresh, created, updated, auto_roles, sync_note FROM ipm_collectors" +
                             (" WHERE enabled=1" if only_enabled else "") +
                             " ORDER BY LOWER(name), ip").fetchall()
     cols = []
@@ -2166,6 +2181,96 @@ def _due(last, interval_min, forced):
     return age is None or age >= interval_min - 0.5
 
 
+def lnms_devices():
+    """LibreNMS devices (database): [{id, ip, name, os, disabled}]; ip as the LibreNMS API gives it."""
+    import socket
+    out = []
+    with lnms_db() as c, c.cursor() as cur:
+        cur.execute("SELECT device_id, hostname, sysName, os, disabled, ip FROM devices")
+        for r in cur.fetchall():
+            ip = ""
+            raw = r["ip"]
+            if isinstance(raw, (bytes, bytearray)) and len(raw) in (4, 16):
+                ip = socket.inet_ntop(socket.AF_INET if len(raw) == 4 else socket.AF_INET6, bytes(raw))
+            out.append({"id": str(r["device_id"]), "ip": ip or r["hostname"], "name": r["sysName"] or r["hostname"],
+                        "os": r["os"] or "", "disabled": bool(r["disabled"])})
+    return out
+
+
+def ipm_sync_collectors(conn, st, t):
+    """
+    Collectors against the LibreNMS device list (every ipm_sync_minutes):
+      device removed or disabled in LibreNMS -> collector disabled (its data becomes absent after the grace delay);
+      device back -> collector enabled again if it had been disabled by this check;
+      new device of the OS filter (and pfSense if chosen) -> collector added, roles chosen automatically;
+      name, OS or IP changed in LibreNMS -> collector updated.
+    Return a short summary.
+    """
+    devs = lnms_devices()
+    by_id = {d["id"]: d for d in devs}
+    routers = _routing_devices()
+    try:
+        ignored = set(json.loads(st.get("ipm_ignored") or "[]"))
+    except ValueError:
+        ignored = set()
+    cols = [dict(r) for r in conn.execute("SELECT ip, device_id, name, os, kind, role_l3, role_l2, enabled, auto_roles, sync_note "
+                                          "FROM ipm_collectors").fetchall()]
+    known_ids = {c["device_id"] for c in cols if c["device_id"]}
+    known_ips = {c["ip"] for c in cols}
+    done = []
+    for c in cols:
+        d = by_id.get(c["device_id"] or "")
+        if d is None or d["disabled"]:
+            if c["enabled"]:
+                why = "removed from LibreNMS" if d is None else "disabled in LibreNMS"
+                conn.execute("UPDATE ipm_collectors SET enabled=0, sync_note=?, updated=? WHERE ip=?",
+                             ("Disabled automatically on %s: device %s" % (t[:16], why), t, c["ip"]))
+                ipm_event(conn, t, "collector", device=c["name"] or c["ip"], source="sync", detail="disabled: device %s" % why)
+                done.append("%s disabled" % c["name"])
+            continue
+        sets, args = [], []
+        if not c["enabled"] and (c["sync_note"] or "").startswith("Disabled automatically"):
+            sets += ["enabled=1", "sync_note=NULL"]
+            ipm_event(conn, t, "collector", device=c["name"] or c["ip"], source="sync", detail="enabled again: device back in LibreNMS")
+            done.append("%s enabled again" % c["name"])
+        if d["name"] and d["name"] != c["name"]:
+            sets.append("name=?")
+            args.append(d["name"])
+        if d["os"] and d["os"] != c["os"]:
+            sets.append("os=?")
+            args.append(d["os"])
+        if c["auto_roles"] and c["kind"] == "cisco" and not c["role_l3"] and d["id"] in routers:
+            sets.append("role_l3=1")
+            ipm_event(conn, t, "collector", device=d["name"], source="sync", detail="L3 role added: the device routes (ARP on several interfaces)")
+        if d["ip"] and d["ip"] != c["ip"] and d["ip"] not in known_ips:
+            sets.append("ip=?")
+            args.append(d["ip"])
+            ipm_event(conn, t, "collector", device=d["name"], source="sync", detail="IP changed in LibreNMS: %s -> %s" % (c["ip"], d["ip"]))
+            done.append("%s IP changed" % d["name"])
+        if sets:
+            conn.execute("UPDATE ipm_collectors SET %s, updated=? WHERE ip=?" % ", ".join(sets), args + [t, c["ip"]])
+    auto_cisco, auto_pf = st.get("ipm_auto_cisco") == "1", st.get("ipm_auto_pfsense") == "1"
+    for d in devs:
+        if d["disabled"] or d["id"] in known_ids or d["ip"] in known_ips or d["id"] in ignored:
+            continue
+        if d["os"] == "pfsense":
+            if not auto_pf:
+                continue
+            kind, l3, l2 = "pfsense", 1, 0
+        elif d["os"] in OS_FILTER and auto_cisco:
+            kind, l3, l2 = "cisco", (1 if d["id"] in routers else 0), 1
+        else:
+            continue
+        conn.execute("INSERT INTO ipm_collectors(ip, device_id, name, os, kind, role_l3, role_l2, enabled, auto_roles, created, updated) "
+                     "VALUES(?,?,?,?,?,?,?,1,1,?,?)", (d["ip"], d["id"], d["name"], d["os"], kind, l3, l2, t, t))
+        ipm_event(conn, t, "collector", device=d["name"], source="sync",
+                  detail="added automatically (%s)" % ("L3" if l3 and not l2 else ("L3 + L2" if l3 else "L2")))
+        known_ips.add(d["ip"])
+        done.append("%s added" % d["name"])
+    set_setting_db(conn, "ipm_sync_last", t)
+    return ", ".join(done)
+
+
 def collect_pass(force=False, only_ip=None):
     """One collection pass (run every minute by netcmd-collect.timer). Return a short summary."""
     import fcntl
@@ -2176,6 +2281,15 @@ def collect_pass(force=False, only_ip=None):
         return "another pass is running"
     try:
         st = get_settings()
+        sync_msg = ""
+        if not only_ip and (force or _due(st.get("ipm_sync_last"), ipm_settings_int(st, "ipm_sync_minutes"), False)):
+            try:
+                with db_lock, db() as conn:
+                    sync_msg = ipm_sync_collectors(conn, st, now())
+                    set_setting_db(conn, "ipm_sync_error", "")
+            except Exception as exc:
+                with db_lock, db() as conn:
+                    set_setting_db(conn, "ipm_sync_error", "LibreNMS device check: %s" % _last_line(exc))
         i3, i2 = ipm_settings_int(st, "ipm_interval_l3"), ipm_settings_int(st, "ipm_interval_l2")
         global_req = st.get("ipm_refresh_req") or ""
         global_forced = bool(global_req) and global_req > (st.get("ipm_refresh_done") or "")
@@ -2292,7 +2406,8 @@ def collect_pass(force=False, only_ip=None):
             if (st.get("ipm_last_purge") or "")[:10] != t[:10]:
                 ipm_purge(conn, st)
                 set_setting_db(conn, "ipm_last_purge", t)
-        return "%d collector job(s)%s" % (len(results), ", LibreNMS import" if lnms_due else "")
+        return "%d collector job(s)%s%s" % (len(results), ", LibreNMS import" if lnms_due else "",
+                                             ("; collectors: " + sync_msg) if sync_msg else "")
     finally:
         fcntl.flock(lock, fcntl.LOCK_UN)
         lock.close()
@@ -2793,6 +2908,11 @@ SETTINGS = """
   Per-device commands: IP-MAC &gt; Collectors &gt; Edit.</div>
  <label style="font-weight:400"><input type="checkbox" name="ipm_confirm" value="1"> I accept an interval below the advised minimum (traffic overload risk)</label>
  <label style="font-weight:400"><input type="checkbox" name="ipm_lnms_import" value="1" {{ 'checked' if st.ipm_lnms_import == '1' }}> Import the ARP and MAC (FDB) tables known by LibreNMS</label>
+ <label style="font-weight:400"><input type="checkbox" name="ipm_auto_cisco" value="1" {{ 'checked' if st.ipm_auto_cisco == '1' }}> New LibreNMS devices of the OS filter ({{ os_filter }}) become collectors automatically (L2, plus L3 when they route)</label>
+ <label style="font-weight:400"><input type="checkbox" name="ipm_auto_pfsense" value="1" {{ 'checked' if st.ipm_auto_pfsense == '1' }}> New pfSense devices become L3 collectors automatically</label>
+ <div class="mut">The LibreNMS device list is checked every {{ st.ipm_sync_minutes }} minutes: a device removed or disabled in LibreNMS disables its collector
+  (its data becomes absent after the absence delay, history kept), a device back enables it again, a changed name or IP is updated.
+  A collector removed by an administrator is never added back automatically (add it again from Collectors &gt; Add devices).</div>
  <label>Logo (square image, shown in the browser tab and left of the NetCmd title)</label>
  <div class="bar"><img src="{{ url_for('logo', v=logo_ver) }}" alt="" style="width:48px;height:48px;object-fit:contain;border:1px solid var(--line);border-radius:6px">
   <span class="mut">{{ 'Custom logo' if st.logo_ext else 'Built-in logo' }}</span></div>
@@ -2996,7 +3116,8 @@ def settings_page():
             values["mac_limit"] = str(max(1, min(1000, int(request.form.get("mac_limit", "")))))
         except ValueError:
             values["mac_limit"] = DEFAULT_SETTINGS["mac_limit"]
-        values["ipm_lnms_import"] = "1" if request.form.get("ipm_lnms_import") == "1" else "0"
+        for k in ("ipm_lnms_import", "ipm_auto_cisco", "ipm_auto_pfsense"):
+            values[k] = "1" if request.form.get(k) == "1" else "0"
         for k, lo, hi in (("ipm_interval_l3", 1, 10080), ("ipm_interval_l2", 1, 10080), ("ipm_grace_l3", 2, 100000),
                           ("ipm_grace_l2", 2, 100000), ("ipm_fresh", 0, 100000), ("ipm_retention", 7, 3650)):
             try:
@@ -3051,7 +3172,7 @@ def settings_page():
     st = get_settings()
     default_lnms = "http://" + request.host.split(":")[0] + "/"
     return page("Settings", SETTINGS, st=st, msg=msg, err=err, default_lnms=default_lnms,
-                logo_ver=st.get("logo_ver", "0"), ipm_min=_min_txt(ipm_min_seconds()[0]))
+                logo_ver=st.get("logo_ver", "0"), ipm_min=_min_txt(ipm_min_seconds()[0]), os_filter=", ".join(OS_FILTER) or "all")
 
 
 @app.route("/run", methods=["POST"])
@@ -3381,6 +3502,9 @@ IPM_COLLECTORS = IPM_NAV + """
  <form method="post" action="{{ url_for('ipm_refresh') }}" class="bar"><button type="submit" class="sec">Refresh now (all collectors)</button>
   <label style="font-weight:400;margin:0"><input type="checkbox" name="confirm" value="1"> I accept the traffic overload risk if the last pass is too recent</label>
   <a class="btn sec" href="{{ url_for('ipm_runs') }}">Runs</a></form>
+ <div class="mut">LibreNMS device check every {{ st.ipm_sync_minutes }} min (last {{ st.ipm_sync_last or 'never' }}{% if st.ipm_sync_error %}, <span class="err">{{ st.ipm_sync_error }}</span>{% endif %}):
+  new devices added automatically: Cisco {{ 'on' if st.ipm_auto_cisco == '1' else 'off' }}, pfSense {{ 'on' if st.ipm_auto_pfsense == '1' else 'off' }};
+  a device removed or disabled in LibreNMS disables its collector; a collector removed here is not added back automatically.</div>
  <div class="mut">LibreNMS import ({{ 'on' if st.ipm_lnms_import == '1' else 'off' }}): last {{ st.ipm_lnms_last or 'never' }}{% if st.ipm_lnms_count %} - {{ st.ipm_lnms_count }}{% endif %}{% if st.ipm_lnms_error %} <span class="err">{{ st.ipm_lnms_error }}</span>{% endif %}</div>
 </div>
 <details class="card" {{ 'open' if not cols }}><summary><b>Add devices</b> <span class="mut">({{ devices|length }} LibreNMS device(s) of the OS filter not yet collectors)</span></summary>
@@ -3441,7 +3565,7 @@ IPM_COLLECTORS = IPM_NAV + """
   <td>{% if c.role_l3 %}{% if c.err_l3 %}<span class="err" title="{{ c.err_l3 }}">&#10007; {{ c.last_l3 or '' }}</span>{% elif c.last_l3 %}<span class="s-ok">&#10003;</span> {{ c.last_l3[5:16] }}{% else %}<span class="mut">never</span>{% endif %}{% endif %}</td>
   <td>{% if c.role_l2 %}{% if c.err_l2 %}<span class="err" title="{{ c.err_l2 }}">&#10007; {{ c.last_l2 or '' }}</span>{% elif c.last_l2 %}<span class="s-ok">&#10003;</span> {{ c.last_l2[5:16] }}{% else %}<span class="mut">never</span>{% endif %}{% endif %}</td>
   <td style="white-space:nowrap"><a class="cli" href="{{ url_for('ipm_collector_edit', ip=c.ip) }}">Edit</a> <a class="cli" href="{{ url_for('ipm_runs', ip=c.ip) }}">Last result</a></td></tr>
-  {% if c.err_l3 or c.err_l2 %}<tr data-k="{{ (c.name ~ ' ' ~ c.ip)|lower }}" data-t="{{ c.kind }}" data-r="{{ rl }}" data-e="err" data-o="{{ '' if c.enabled else 'off' }}" class="cerr"><td></td><td colspan="10" class="err">{{ c.err_l3 or c.err_l2 }}</td></tr>{% endif %}
+  {% if c.err_l3 or c.err_l2 or c.sync_note %}<tr data-k="{{ (c.name ~ ' ' ~ c.ip)|lower }}" data-t="{{ c.kind }}" data-r="{{ rl }}" data-e="{{ 'err' if c.err_l3 or c.err_l2 else '' }}" data-o="{{ '' if c.enabled else 'off' }}" class="cerr"><td></td><td colspan="10" class="{{ 'err' if c.err_l3 or c.err_l2 else 'mut' }}">{{ c.sync_note or c.err_l3 or c.err_l2 }}</td></tr>{% endif %}
  {% else %}<tr><td colspan="11" class="mut">No collector yet: Add devices above.</td></tr>{% endfor %}
  </table>
 </form>
@@ -3651,6 +3775,13 @@ def ipm_collectors():
                         l3, l2 = 1, 1
                     else:
                         l3, l2 = (1 if d.get("id") in routers else 0), 1
+                    try:
+                        ign = set(json.loads(get_setting_db(conn, "ipm_ignored") or "[]"))
+                    except ValueError:
+                        ign = set()
+                    if d.get("id") in ign:
+                        ign.discard(d.get("id"))
+                        set_setting_db(conn, "ipm_ignored", json.dumps(sorted(ign)))
                     conn.execute(
                         "INSERT INTO ipm_collectors(ip, device_id, name, os, kind, role_l3, role_l2, cred_id, port, transport, "
                         "enabled, created, updated) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?) ON CONFLICT(ip) DO NOTHING",
@@ -3681,6 +3812,20 @@ def ipm_collectors():
                 user=g.get("user"))
 
 
+def ipm_ignore(conn, ips, add):
+    """LibreNMS device ids of collectors removed by an administrator are never added back automatically."""
+    try:
+        ignored = set(json.loads(get_setting_db(conn, "ipm_ignored") or "[]"))
+    except ValueError:
+        ignored = set()
+    for ip in ips:
+        r = conn.execute("SELECT device_id FROM ipm_collectors WHERE ip=?", (ip,)).fetchone()
+        dev_id = r["device_id"] if r else None
+        if dev_id:
+            (ignored.add if add else ignored.discard)(str(dev_id))
+    set_setting_db(conn, "ipm_ignored", json.dumps(sorted(ignored)))
+
+
 @app.route("/collectors/bulk", methods=["POST"])
 def ipm_collectors_bulk():
     """Ticks L3 / L2 / On of the whole list, or one action on the selected collectors."""
@@ -3694,8 +3839,9 @@ def ipm_collectors_bulk():
                 l3 = 1 if request.form.get("l3_" + ip) == "1" else 0
                 l2 = 1 if request.form.get("l2_" + ip) == "1" and kinds[ip] == "cisco" else 0
                 on = 1 if request.form.get("on_" + ip) == "1" else 0
-                conn.execute("UPDATE ipm_collectors SET role_l3=?, role_l2=?, enabled=?, updated=? WHERE ip=? AND "
-                             "(role_l3<>? OR role_l2<>? OR enabled<>?)", (l3, l2, on, t, ip, l3, l2, on))
+                conn.execute("UPDATE ipm_collectors SET auto_roles=CASE WHEN role_l3<>? OR role_l2<>? THEN 0 ELSE auto_roles END, "
+                             "sync_note=CASE WHEN ?=1 THEN NULL ELSE sync_note END, role_l3=?, role_l2=?, enabled=?, updated=? "
+                             "WHERE ip=? AND (role_l3<>? OR role_l2<>? OR enabled<>?)", (l3, l2, on, l3, l2, on, t, ip, l3, l2, on))
         msg = "Roles saved for %d collector(s)." % len(rows)
     elif action == "bulk":
         sel = [ip for ip in request.form.getlist("sel") if ip in kinds]
@@ -3707,9 +3853,11 @@ def ipm_collectors_bulk():
         with db_lock, db() as conn:
             for ip in sel:
                 if op == "remove":
+                    ipm_ignore(conn, [ip], True)
                     conn.execute("DELETE FROM ipm_collectors WHERE ip=?", (ip,))
                 else:
-                    conn.execute("UPDATE ipm_collectors SET %s, updated=? WHERE ip=?" % sets[op], (t, ip))
+                    conn.execute("UPDATE ipm_collectors SET %s, %supdated=? WHERE ip=?" % (
+                        sets[op], "auto_roles=0, " if op in ("l3l2", "l2", "l3") else ("sync_note=NULL, " if op == "enable" else "")), (t, ip))
         msg = "%s: %d collector(s)." % ({"l3l2": "L3 + L2", "l2": "L2 only", "l3": "L3 only", "enable": "Enabled", "disable": "Disabled",
                                          "refresh": "Refresh requested (within a minute)", "remove": "Removed, history kept"}[op], len(sel))
     else:
@@ -3733,6 +3881,7 @@ def ipm_collector_edit(ip):
         action = request.form.get("action", "save")
         if action == "delete":
             with db_lock, db() as conn:
+                ipm_ignore(conn, [ip], True)
                 conn.execute("DELETE FROM ipm_collectors WHERE ip=?", (ip,))
             return redirect(url_for("ipm_collectors", m="Collector %s removed (history kept)." % ip))
         port = request.form.get("port", "").strip()
@@ -3757,9 +3906,12 @@ def ipm_collector_edit(ip):
             if json.dumps(ovr, sort_keys=True) != json.dumps(c["ovr"], sort_keys=True):
                 detect = {}
             with db_lock, db() as conn:
-                conn.execute("UPDATE ipm_collectors SET enabled=?, role_l3=?, role_l2=?, cred_id=?, port=?, transport=?, ovr=?, "
+                conn.execute("UPDATE ipm_collectors SET auto_roles=CASE WHEN role_l3<>? OR role_l2<>? THEN 0 ELSE auto_roles END, "
+                             "sync_note=CASE WHEN ?=1 THEN NULL ELSE sync_note END, "
+                             "enabled=?, role_l3=?, role_l2=?, cred_id=?, port=?, transport=?, ovr=?, "
                              "detect=?, updated=?, refresh=? WHERE ip=?",
-                             (1 if request.form.get("enabled") == "1" else 0, l3, l2,
+                             (l3, l2, 1 if request.form.get("enabled") == "1" else 0,
+                              1 if request.form.get("enabled") == "1" else 0, l3, l2,
                               int(cred_id) if cred_id.isdigit() else None, int(port) if port else None,
                               transport if transport in ("auto", "ssh", "telnet") else "auto", json.dumps(ovr),
                               json.dumps(detect), now(), 1 if action == "test" else 0, ip))
@@ -3912,7 +4064,7 @@ def ipm_changes():
         fh = mac12(f) or re.sub(r"[^0-9a-f]", "", f)
         rows = [r for r in rows if f in " ".join(str(r.get(k) or "") for k in ("ip", "vrf", "device", "port", "detail")).lower()
                 or (fh and fh in (r.get("mac") or "") + (r.get("old_mac") or ""))]
-    types = ["new", "replaced", "absent", "back", "moved", "ip_unknown", "conflict"]
+    types = ["new", "replaced", "absent", "back", "moved", "ip_unknown", "conflict", "collector"]
     return page("IP-MAC", IPM_CHANGES, tab="changes", rows=rows, h=h, typ=typ, f=f, types=types, disp=mac_disp,
                 user=g.get("user"))
 
