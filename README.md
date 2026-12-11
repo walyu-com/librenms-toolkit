@@ -99,8 +99,11 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
   the devices are added and changeable per device. Stored passwords are encrypted
   (`/etc/netcmd/cred.key`, Fernet) and never displayed.
 - The ARP and FDB tables known by LibreNMS (`ipv4_mac`, `ports_fdb`) are imported too, without
-  overriding a recent observation of a live collector; the FDB of a device that is itself an L2
-  collector is not imported.
+  overriding a recent observation of a live collector: the ARP (FDB) of a device that is itself an
+  L3 (L2) collector is not imported, nor an IP seen live in any VRF (LibreNMS often stores ARP
+  entries without VRF). For one IP, the ARP entries of network devices (OS filter + pfSense) win
+  over those of end devices (access points, printers...); an IP on which end devices disagree is
+  not stored (count shown on the Collectors page).
 - Differential storage: one row per binding episode (VRF, IP, MAC, first seen, last seen). Same IP +
   same MAC: only "last seen" changes. Another MAC on the IP: the previous episode is closed
   (`replaced`). An IP not seen any more during the absence delay, while its source was collected

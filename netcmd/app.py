@@ -19,6 +19,7 @@ import csv
 import io
 import ipaddress
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -97,6 +98,7 @@ app.config.update(SESSION_COOKIE_NAME="netcmd_session", SESSION_COOKIE_HTTPONLY=
                   PERMANENT_SESSION_LIFETIME=timedelta(hours=SESSION_HOURS))
 db_lock = threading.Lock()
 executor = ThreadPoolExecutor(max_workers=WORKERS)
+logging.getLogger("paramiko").setLevel(logging.CRITICAL)  # kex / banner tracebacks; the error is reported per device
 _cache = {"time": 0.0, "devices": [], "error": "", "groups": []}
 
 
@@ -1724,14 +1726,16 @@ def lnms_import():
     arp, macs, vendors = [], [], {}
     try:
         with lnms_db() as c, c.cursor() as cur:
-            cur.execute("SELECT i.ipv4_address AS ip, i.mac_address AS mac, i.context_name AS vrf, d.hostname, "
-                        "d.sysName, p.ifName FROM ipv4_mac i JOIN devices d ON d.device_id=i.device_id "
+            cur.execute("SELECT i.ipv4_address AS ip, i.mac_address AS mac, i.context_name AS vrf, d.device_id, d.os, "
+                        "d.hostname, d.sysName, p.ifName FROM ipv4_mac i JOIN devices d ON d.device_id=i.device_id "
                         "LEFT JOIN ports p ON p.port_id=i.port_id WHERE d.disabled=0")
+            net_os = set(OS_FILTER) | {"pfsense"}
             for r in cur.fetchall():
                 mac = mac12(r["mac"])
                 if mac and is_ipv4(r["ip"]) and mac != "000000000000":
                     arp.append({"vrf": r["vrf"] or "", "ip": r["ip"], "mac": mac, "intf": r["ifName"] or "",
-                                "local": False, "src_ip": r["hostname"], "src_name": r["sysName"] or r["hostname"]})
+                                "local": False, "src_ip": r["hostname"], "src_name": r["sysName"] or r["hostname"],
+                                "device_id": str(r["device_id"]), "prio": 0 if r["os"] in net_os else 1})
             # LibreNMS >= 2026-11: ports_fdb.vlan = VLAN number; before: ports_fdb.vlan_id -> vlans.vlan_id
             cur.execute("SHOW COLUMNS FROM ports_fdb LIKE 'vlan'")
             if cur.fetchone():
@@ -1739,7 +1743,7 @@ def lnms_import():
             else:
                 vlan_sql = "v.vlan_vlan"
                 vlan_join = " LEFT JOIN vlans v ON v.vlan_id=f.vlan_id AND v.device_id=f.device_id"
-            cur.execute("SELECT f.mac_address AS mac, %s, f.updated_at, d.hostname, d.sysName, p.port_id, p.ifName, "
+            cur.execute("SELECT f.mac_address AS mac, %s, f.updated_at, d.device_id, d.hostname, d.sysName, p.port_id, p.ifName, "
                         "p.ifTrunk FROM ports_fdb f JOIN devices d ON d.device_id=f.device_id "
                         "JOIN ports p ON p.port_id=f.port_id%s WHERE d.disabled=0" % (vlan_sql, vlan_join))
             rows = cur.fetchall()
@@ -1752,7 +1756,8 @@ def lnms_import():
                 seen = r["updated_at"].strftime("%Y-%m-%d %H:%M:%S") if r["updated_at"] else now()
                 macs.append({"mac": mac, "vlan": str(r["vlan_vlan"] or ""), "port": if_key(r["ifName"] or ""),
                              "edge": not r["ifTrunk"] and r["port_id"] not in linked, "seen": seen,
-                             "dev_ip": r["hostname"], "dev_name": r["sysName"] or r["hostname"]})
+                             "dev_ip": r["hostname"], "dev_name": r["sysName"] or r["hostname"],
+                             "device_id": str(r["device_id"])})
             try:
                 cur.execute("SELECT oui, vendor FROM vendor_ouis")
                 vendors = {mac12(r["oui"] + "000000")[:6]: r["vendor"] for r in cur.fetchall() if r["oui"]}
@@ -1771,12 +1776,14 @@ def ipm_event(conn, t, typ, **kw):
                   kw.get("port"), kw.get("vlan"), kw.get("source"), kw.get("detail")))
 
 
-def ipm_apply_l3(conn, sightings, t, src_type, live_keys=None, grace=240):
+def ipm_apply_l3(conn, sightings, t, src_type, live_keys=None, grace=240, stats=None):
     """
-    sightings: [{vrf, ip, mac, intf, local, src_ip, src_name}]. Same IP + MAC: last seen only; IP with another
-    MAC: previous episode closed as 'replaced'. LibreNMS rows never override a recent live observation.
+    sightings: [{vrf, ip, mac, intf, local, src_ip, src_name, st?, prio?}]. Same IP + MAC: last seen only; IP with
+    another MAC: previous episode closed as 'replaced'. LibreNMS rows never override a recent live observation;
+    for one IP, only the rows of the best device class are used (prio 0: network devices, 1: others), and an IP
+    on which end devices disagree is not stored.
     """
-    by_key = {}
+    by_key, skipped = {}, []
     for s in sightings:
         if s["mac"] and not mac_is_multicast(s["mac"]) and s["mac"] != "000000000000":
             by_key.setdefault((s["vrf"], s["ip"]), []).append(s)
@@ -1789,7 +1796,12 @@ def ipm_apply_l3(conn, sightings, t, src_type, live_keys=None, grace=240):
         if src_type == "lnms" and any(r["src_type"] != "lnms" and r["last_seen"] >= recent for r in open_rows):
             continue
         hosts = [s for s in lst if not mac_is_virtual(s["mac"])] or lst
+        best = min(s.get("prio", 0) for s in hosts)
+        hosts = [s for s in hosts if s.get("prio", 0) == best]
         macs = list(dict.fromkeys(s["mac"] for s in hosts))
+        if len(macs) > 1 and best > 0:
+            skipped.append((vrf, ip))  # LibreNMS ARP of end devices (APs, printers...) that disagree: not stored
+            continue
         if len(macs) > 1:
             last = conn.execute("SELECT ts FROM ipm_events WHERE type='conflict' AND vrf=? AND ip=? ORDER BY id DESC LIMIT 1",
                                 (vrf, ip)).fetchone()
@@ -1816,7 +1828,9 @@ def ipm_apply_l3(conn, sightings, t, src_type, live_keys=None, grace=240):
         for r in open_rows:
             if r["mac"] not in macs:
                 conn.execute("UPDATE ipm_ip SET state='replaced', ended=? WHERE id=?", (t, r["id"]))
-    return set(by_key)
+    if stats is not None:
+        stats["ambiguous"] = len(skipped)
+    return set(by_key) - set(skipped)
 
 
 def ipm_apply_l2(conn, sightings, t, src_type, local_macs, skip_devices=(), grace=120):
@@ -2057,14 +2071,26 @@ def collect_pass(force=False, only_ip=None):
             vendors = {}
             if lnms_due:
                 arp, macs, vendors, err = lnms_rows
+                stats = {"ambiguous": 0}
                 if not err:
-                    ipm_apply_l3(conn, arp, t, "lnms", live_keys=live_l3, grace=grace3)
-                    l2_cols = {r["ip"] for r in conn.execute("SELECT ip FROM ipm_collectors WHERE enabled=1 AND role_l2=1").fetchall()}
-                    ipm_apply_l2(conn, macs, t, "lnms", local_macs, skip_devices=l2_cols, grace=grace2)
+                    # devices collected live are not imported; an IP seen live (any VRF) is not imported either,
+                    # LibreNMS often has no VRF (context) for its ARP entries
+                    l3_ids = {r["device_id"] for r in conn.execute(
+                        "SELECT device_id FROM ipm_collectors WHERE enabled=1 AND role_l3=1 AND device_id IS NOT NULL").fetchall()}
+                    l2_ids = {r["device_id"] for r in conn.execute(
+                        "SELECT device_id FROM ipm_collectors WHERE enabled=1 AND role_l2=1 AND device_id IS NOT NULL").fetchall()}
+                    live_ips = {k[1] for k in live_l3} | {r["ip"] for r in conn.execute(
+                        "SELECT DISTINCT ip FROM ipm_ip WHERE state='active' AND src_type IN ('cli','pfsense') AND last_seen>=?",
+                        (ts_minus(grace3),)).fetchall()}
+                    arp = [a for a in arp if a["device_id"] not in l3_ids and a["ip"] not in live_ips]
+                    macs = [m for m in macs if m["device_id"] not in l2_ids]
+                    ipm_apply_l3(conn, arp, t, "lnms", live_keys=live_l3, grace=grace3, stats=stats)
+                    ipm_apply_l2(conn, macs, t, "lnms", local_macs, grace=grace2)
                     set_setting_db(conn, "ipm_lnms_ok", t)
                 set_setting_db(conn, "ipm_lnms_last", t)
                 set_setting_db(conn, "ipm_lnms_error", err)
-                set_setting_db(conn, "ipm_lnms_count", "%d ARP, %d FDB" % (len(arp), len(macs)))
+                set_setting_db(conn, "ipm_lnms_count", "%d ARP, %d FDB imported, %d ambiguous IP(s) skipped" % (
+                    len(arp), len(macs), stats["ambiguous"]))
             if global_forced and not only_ip:
                 set_setting_db(conn, "ipm_refresh_done", t)
             ipm_absence(conn, t, st)
