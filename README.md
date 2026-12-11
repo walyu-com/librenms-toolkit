@@ -86,13 +86,20 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
 
 ### IP-MAC history (v19)
 
-- Collectors chosen among the LibreNMS devices (IP-MAC > Collectors), two roles that can be combined:
+- Collectors chosen among the LibreNMS devices (IP-MAC > Collectors: list with filters by name, type,
+  role and errors, L3 / L2 / On ticks per device, actions on a selection), two roles that can be combined:
   - L3: ARP tables, global table and every VRF (`show vrf brief`, fallback `show ip vrf brief`,
     none when both are refused, e.g. C1000 or routers without VRF; per-device fixed list, exclusion
     list or "no VRF" possible). pfSense (OS `pfsense`) is an L3 collector: `arp --libxo json -an`
     over SSH (exec, no shell menu).
-  - L2: `show mac address-table` (fallback `show mac-address-table`), with the port and VLAN. A port
-    is an edge port when it is not a trunk, has no CDP / LLDP neighbor and is not an SVI.
+  - L2: `show mac address-table` (fallback `show mac-address-table`), with the port and VLAN; CDP /
+    LLDP neighbors and `show etherchannel summary` once a day.
+- Location of a MAC: among the ports where it is seen in the last pass, the ports leading to another
+  switch are ignored (CDP / LLDP neighbor that is an L2 collector or a LibreNMS FDB device, or a
+  Cisco switch / router announced by CDP; Port-channels through their members), then the port with
+  the fewest MAC addresses wins (in a switched tree, a port towards the MAC carries at least the MACs
+  of the final port). A trunk towards a host (VMware ESXi, access point, IP phone) stays a possible
+  location. The search page lists every port where the MAC is seen, with its MAC count and role.
   - Default commands in Settings, every command can be replaced per device.
 - Account: the Oxidized account by default (read from the Oxidized configuration at each pass, SSH
   port of the LibreNMS device or of the Oxidized model, else 22), or a stored account chosen when
@@ -107,8 +114,8 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
 - Differential storage: one row per binding episode (VRF, IP, MAC, first seen, last seen). Same IP +
   same MAC: only "last seen" changes. Another MAC on the IP: the previous episode is closed
   (`replaced`). An IP not seen any more during the absence delay, while its source was collected
-  successfully, keeps its last MAC (`absent`). Same principle for MAC locations (`moved` when a MAC
-  appears on another edge port). Local MACs of the collectors (`bia`, own ARP entries, CPU) are
+  successfully, keeps its last MAC (`absent`). Same principle for MAC locations (`moved` when the
+  chosen location changes). Local MACs of the collectors (`bia`, own ARP entries, CPU) are
   excluded from the MAC tables; HSRP / VRRP / GLBP virtual MACs are not conflicts.
 - A MAC seen in a MAC table without any active IP is marked "IP unknown since <date>".
 - Reports: search by IP (optionally "at this date and time"), subnet or MAC prefix, CSV export;
