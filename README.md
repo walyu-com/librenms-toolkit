@@ -6,7 +6,7 @@ Companion tools for a [LibreNMS](https://www.librenms.org/) server managing Cisc
 
 | Component | Type | Purpose |
 |---|---|---|
-| [NetCmd](netcmd/) | Standalone web app (Python, port 8090) | Send the same CLI commands to many Cisco devices (SSH / Telnet), with per-device history and outputs; MAC Trace (locate the switch port of a MAC address) |
+| [NetCmd](netcmd/) | Standalone web app (Python, port 8090) | Send the same CLI commands to many Cisco devices (SSH / Telnet), with per-device history and outputs; MAC Trace (locate the switch port of a MAC address); IP-MAC history (which MAC used an IP address, and where, at any date) |
 | [CiscoEox](plugins/CiscoEox/) | LibreNMS local plugin | Cisco PSIRT advisories (openVuln API) and hardware / software End-of-Life dates on each device page |
 | [Comment](plugins/Comment/) | LibreNMS local plugin | Device notes with Markdown, simple HTML, line breaks, inline editor and a common first line |
 | [Netcmd](plugins/Netcmd/) | LibreNMS local plugin | Menu entry and device page links to NetCmd (new run, MAC trace, history) |
@@ -84,8 +84,49 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
   then Telnet is used in "SSH, then Telnet" mode; a real password refusal is never retried.
 - Configuration: `/etc/netcmd/netcmd.env` (LibreNMS URL and API token, OS filter, timeouts, port).
 
-NetCmd has no authentication of its own: restrict access to port 8090 (firewall) to the admin
-networks.
+### IP-MAC history (v19)
+
+- Collectors chosen among the LibreNMS devices (IP-MAC > Collectors), two roles that can be combined:
+  - L3: ARP tables, global table and every VRF (`show vrf brief`, fallback `show ip vrf brief`,
+    none when both are refused, e.g. C1000 or routers without VRF; per-device fixed list, exclusion
+    list or "no VRF" possible). pfSense (OS `pfsense`) is an L3 collector: `arp --libxo json -an`
+    over SSH (exec, no shell menu).
+  - L2: `show mac address-table` (fallback `show mac-address-table`), with the port and VLAN. A port
+    is an edge port when it is not a trunk, has no CDP / LLDP neighbor and is not an SVI.
+  - Default commands in Settings, every command can be replaced per device.
+- Account: the Oxidized account by default (read from the Oxidized configuration at each pass, SSH
+  port of the LibreNMS device or of the Oxidized model, else 22), or a stored account chosen when
+  the devices are added and changeable per device. Stored passwords are encrypted
+  (`/etc/netcmd/cred.key`, Fernet) and never displayed.
+- The ARP and FDB tables known by LibreNMS (`ipv4_mac`, `ports_fdb`) are imported too, without
+  overriding a recent observation of a live collector; the FDB of a device that is itself an L2
+  collector is not imported.
+- Differential storage: one row per binding episode (VRF, IP, MAC, first seen, last seen). Same IP +
+  same MAC: only "last seen" changes. Another MAC on the IP: the previous episode is closed
+  (`replaced`). An IP not seen any more during the absence delay, while its source was collected
+  successfully, keeps its last MAC (`absent`). Same principle for MAC locations (`moved` when a MAC
+  appears on another edge port). Local MACs of the collectors (`bia`, own ARP entries, CPU) are
+  excluded from the MAC tables; HSRP / VRRP / GLBP virtual MACs are not conflicts.
+- A MAC seen in a MAC table without any active IP is marked "IP unknown since <date>".
+- Reports: search by IP (optionally "at this date and time"), subnet or MAC prefix, CSV export;
+  changes (new, replaced, absent, back, moved, IP unknown, conflict); conflicts (one IP, several
+  MACs); MACs without IP. MAC Trace shows the database answer first; IP-MAC > Trace answers from
+  the database and starts a live trace (collector account) when the answer is older than the
+  freshness delay. Live traces feed the database.
+- Frequency: 60 minutes by default for L3 and for L2 (Settings), "Refresh now" for all collectors
+  or one. Advised minimum: 60 s per L3 collector + 30 s per L2 collector; a lower value is applied
+  only after confirming the traffic overload risk.
+- Collection: `netcmd-collect.timer` runs `app.py --collect` every minute (user `netcmd`), which
+  runs only what is due. Collection logs: IP-MAC > Collectors > Runs (30 days).
+
+### Access
+
+- Sign-in with the LibreNMS accounts (MySQL authentication of LibreNMS): role `admin` = full
+  access, role `global-read` = reports, history and database lookups; other accounts are refused.
+  Read-only MariaDB account `netcmd_ro` (SELECT on `users`, `roles`, `model_has_roles`, `ipv4_mac`,
+  `ports_fdb`, `ports`, `devices`, `links`, `vlans`, `vendor_ouis`), created by the installer.
+- `NETCMD_AUTH=off` in `/etc/netcmd/netcmd.env` disables the sign-in (v18 behaviour): restrict access
+  to port 8090 (firewall) to the admin networks in that case.
 
 ## CiscoEox
 
@@ -128,6 +169,7 @@ Built on and for:
 | [Flask](https://flask.palletsprojects.com/) / [Waitress](https://docs.pylonsproject.org/projects/waitress/) | NetCmd web application and server | BSD-3-Clause / ZPL-2.1 |
 | [CiscoMacTrace](https://github.com/walyu-com/CiscoMacTrace) | MAC Trace logic (NetCmd), same author | Apache-2.0 |
 | [Requests](https://requests.readthedocs.io/) | NetCmd calls to the LibreNMS API | Apache-2.0 |
+| [PyMySQL](https://github.com/PyMySQL/PyMySQL), [bcrypt](https://github.com/pyca/bcrypt), [cryptography](https://cryptography.io/), [PyYAML](https://pyyaml.org/) | NetCmd: LibreNMS accounts and tables, stored account encryption, Oxidized configuration | MIT / Apache-2.0 / Apache-2.0 or BSD / MIT |
 | [Cisco PSIRT openVuln API](https://developer.cisco.com/docs/psirt/) | Security advisories (CiscoEox) | Cisco API terms of service |
 
 Cisco, IOS and Catalyst are trademarks of Cisco Systems, Inc. This project is not affiliated with
