@@ -102,6 +102,12 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
   the port with the fewest MAC addresses in the last pass of its switch (in a switched tree, a port
   towards the MAC carries at least the MACs of the final port), then the most recent sighting. A trunk towards a host (VMware ESXi, access point, IP phone) stays a possible
   location. The search page lists every port where the MAC is seen, with its MAC count and role.
+  - Probable uplink (v19.2): a port with at least 10 MAC addresses (Settings), even without CDP / LLDP
+    neighbor (e.g. the uplink of a non-Cisco switch known only through the LibreNMS FDB). When every active
+    sighting of a MAC is on a probable uplink or a link to a known switch, its last access port (switch MAC
+    table or live MAC Trace, absent for at most 7 days, Settings, 0 = off) stays its location: quiet hosts
+    (building automation, sensors) age out of the access switch while an uplink switch keeps them longer.
+    An active sighting on another access port always wins (real move).
   - Default commands in Settings, every command can be replaced per device.
 - Collectors follow the LibreNMS device list (checked every 15 minutes, database `devices`): a new
   device of the OS filter becomes a collector automatically (L2, plus L3 when LibreNMS has ARP entries
