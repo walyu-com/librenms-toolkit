@@ -134,6 +134,9 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
   chosen location changes). Local MACs of the collectors (`bia`, own ARP entries, CPU) are
   excluded from the MAC tables; HSRP / VRRP / GLBP virtual MACs are not conflicts.
 - A MAC seen in a MAC table without any active IP is marked "IP unknown since <date>".
+- Tables of the IP-MAC pages (v19.3): click a column title to sort (ascending, then descending; numbers, IP
+  addresses and port names in natural order, empty cells last); "Export view (CSV)" above each table saves the
+  rows shown, in the order shown (filters and sort applied, `;` separator, UTF-8 with BOM).
 - Reports: search by IP (optionally "at this date and time"), subnet or MAC prefix, CSV export;
   changes (new, replaced, absent, back, moved, IP unknown, conflict); conflicts (one IP, several
   MACs); MACs without IP. MAC Trace shows the database answer first; IP-MAC > Trace answers from
