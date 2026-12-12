@@ -4042,7 +4042,7 @@ def ipm_search_csv():
                     dev[1] or dev[0], m.get("port") or "", m.get("vlan") or ""])
     w.writerow([])
     w.writerow([EXPORT_MARK])
-    return Response("﻿" + buf.getvalue(), mimetype="text/csv",
+    return Response("\ufeff" + buf.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition": "attachment; filename=ipmac-%s.csv" % re.sub(r"[^0-9A-Za-z.]+", "_", q)})
 
 

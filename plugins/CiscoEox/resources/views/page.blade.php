@@ -167,7 +167,7 @@
         const visible = new Set(rows.map((r, i) => r.style.display === 'none' ? -1 : i));
         const esc = v => { v = String(v ?? ''); return /[";\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
         const lines = [head.map(esc).join(';')].concat(data.filter((x, i) => visible.has(i)).map(x => x.map(esc).join(';')));
-        const blob = new Blob(['﻿' + lines.join('\r\n')], {type: 'text/csv;charset=utf-8'});
+        const blob = new Blob(['\uFEFF' + lines.join('\r\n')], {type: 'text/csv;charset=utf-8'});
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
         a.download = 'cisco-lifecycle-' + new Date().toISOString().slice(0, 10) + '.csv';
