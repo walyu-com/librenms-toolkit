@@ -120,6 +120,9 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
     table or live MAC Trace, absent for at most 7 days, Settings, 0 = off) stays its location: quiet hosts
     (building automation, sensors) age out of the access switch while an uplink switch keeps them longer.
     An active sighting on another access port always wins (real move).
+  - v19.5: a port whose CDP / LLDP neighbor is a host (access point, ESXi, IP phone) stays an access port
+    whatever its MAC count; a MAC that no switch sees any more (quiet host, aged out after the switch aging time,
+    300 s on Catalyst 1300) keeps its last access port from the LibreNMS FDB table as well (7 days).
   - Default commands in Settings, every command can be replaced per device.
 - Collectors follow the LibreNMS device list (checked every 15 minutes, database `devices`): a new
   device of the OS filter becomes a collector automatically (L2, plus L3 when LibreNMS has ARP entries
