@@ -2,7 +2,7 @@
 
 /*
  * Netcmd - LibreNMS local plugin
- * Device overview bar (Cisco IOS / IOS-XE): new netcmd run with this device preselected,
+ * Device overview bar (Cisco IOS / IOS-XE, Cisco SMB / Catalyst 1300, MikroTik RouterOS): new netcmd run with this device preselected,
  * MAC trace starting from this device, and netcmd history of this device.
  */
 

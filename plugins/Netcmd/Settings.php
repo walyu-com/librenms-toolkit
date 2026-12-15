@@ -13,7 +13,7 @@ use App\Plugins\Hooks\SettingsHook;
 class Settings extends SettingsHook
 {
     // LibreNMS os handled by netcmd (NETCMD_OS_FILTER default)
-    public const OS = ['ios', 'iosxe'];
+    public const OS = ['ios', 'iosxe', 'ciscosb', 'routeros'];
 
     /**
      * netcmd base URL: setting, or http://<host used to reach LibreNMS>:8090

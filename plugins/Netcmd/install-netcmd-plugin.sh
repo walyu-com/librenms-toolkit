@@ -38,7 +38,7 @@ use App\Plugins\Hooks\SettingsHook;
 class Settings extends SettingsHook
 {
     // LibreNMS os handled by netcmd (NETCMD_OS_FILTER default)
-    public const OS = ['ios', 'iosxe'];
+    public const OS = ['ios', 'iosxe', 'ciscosb', 'routeros'];
 
     /**
      * netcmd base URL: setting, or http://<host used to reach LibreNMS>:8090
@@ -95,7 +95,7 @@ cat > "${PLUGIN_DIR}/DeviceOverview.php" <<'EOF_NETCMDPLUGIN_2'
 
 /*
  * Netcmd - LibreNMS local plugin
- * Device overview bar (Cisco IOS / IOS-XE): new netcmd run with this device preselected,
+ * Device overview bar (Cisco IOS / IOS-XE, Cisco SMB / Catalyst 1300, MikroTik RouterOS): new netcmd run with this device preselected,
  * MAC trace starting from this device, and netcmd history of this device.
  */
 

@@ -39,7 +39,7 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
 
 ## NetCmd
 
-- Device list from the LibreNMS API (`/api/v0/devices`), filtered by OS (default `ios,iosxe`), with
+- Device list from the LibreNMS API (`/api/v0/devices`), filtered by OS (default `ios,iosxe,ciscosb,routeros`), with
   LibreNMS device groups as filter, sort by name or IP, preselection with `/?ip=<address>`;
   Telnet, SSH and History links on each device.
 - Commands sent as typed with Netmiko, in parallel; `enable` handling (login password or a specific
@@ -47,6 +47,18 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
 - Any device prompt (exec, config, config-xxx) ends a command; `[confirm]`, `[yes/no]` and
   `... [default]?` questions too. An empty line in the command list sends Enter (default answer).
   NetCmd never answers a question on its own.
+- Supported device families (v19.4), chosen from the LibreNMS OS of each device:
+  | LibreNMS OS | Devices | Connection |
+  | --- | --- | --- |
+  | `ios`, `iosxe` | Cisco IOS / IOS-XE | Netmiko `cisco_ios` (SSH, Telnet) |
+  | `ciscosb` | Cisco Catalyst 1200 / 1300, CBS 250 / 350 | SSH 'none' authentication then `User Name:` / `Password:` in the shell, paging off with `terminal datadump` (SSH, Telnet) |
+  | `routeros` | MikroTik RouterOS | Netmiko `mikrotik_routeros` (SSH only, no enable mode) |
+
+  MAC Trace and the IP-MAC collectors read on Catalyst 1300 `show mac address-table`, `show vlan` (ports with
+  tagged VLANs = trunks), `show cdp neighbors detail`, `show lldp neighbors`, `show arp`; on RouterOS
+  `/interface bridge host`, `/ip neighbor`, `/ip arp` and `/ip dhcp-server lease`. A trace also follows an
+  access port whose CDP / MNDP neighbor is a LibreNMS device of the OS filter (for example a MikroTik behind a
+  Catalyst 1300 port).
 - Status per device: `ok`, `potential error` (lines starting with `%`), `cmd_error` (known IOS
   errors, timeout), `conn_error`.
 - Scripts: saved command sets with a free description and creation / modification dates (Scripts
