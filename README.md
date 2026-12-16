@@ -164,14 +164,15 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
   runs only what is due. IP-MAC > Collectors > Last result: full transcript of the last pass of a
   collector (L3 and L2, `.txt`); run list (status, entries, duration, error) kept 30 days.
 
-### Microsoft 365 mail connector (v19.6)
+### Mail and LibreNMS alerts (v19.6)
 
-- **Mail** page (admins): Microsoft Graph `sendMail` with an Entra application per tenant (client
-  secret or certificate, encrypted with `cred.key`), test mail, mail log.
-- `POST /api/notify` (token, no sign-in): target of a LibreNMS **API** alert transport, so the
-  LibreNMS alerts are sent through Microsoft 365 instead of SMTP.
-- Activation procedure (Entra application, `Mail.Send`, restriction to the sender mailbox with
-  Exchange RBAC for Applications, LibreNMS transport): [docs/M365-CONNECTOR.md](docs/M365-CONNECTOR.md).
+- **Mail** page (admins): send with Microsoft 365 (Graph), an SMTP server or Gmail (app password);
+  test mail, mail log. Secrets encrypted with `cred.key`.
+- Microsoft 365: `netcmd/netcmd-m365-setup.ps1` prepares the tenant (application, secret, shared
+  sender mailbox, Exchange RBAC restriction) and prints one block to paste in NetCmd.
+- **Create LibreNMS transport**: one click creates the LibreNMS API transport (and the alert operation
+  on recent LibreNMS versions) that sends the alerts through NetCmd (`POST /api/notify`).
+- Procedure: [docs/M365-CONNECTOR.md](docs/M365-CONNECTOR.md).
 
 ### Access
 

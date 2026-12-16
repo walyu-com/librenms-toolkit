@@ -1,127 +1,99 @@
-# NetCmd - Microsoft 365 mail connector (v19.6)
+# NetCmd - Mail and LibreNMS alerts (v19.6)
 
-NetCmd sends mail through Microsoft Graph (`POST /users/{sender}/sendMail`) with an Entra ID
-application (client credentials flow, application permission `Mail.Send`). It is used for:
+NetCmd sends mail (LibreNMS alerts, and the NetCmd notifications of the next versions) with one of
+three providers, chosen on the **Mail** page (admins):
 
-- the LibreNMS alerts (LibreNMS API transport -> `POST /api/notify` on NetCmd), which replaces the
-  SMTP mail of LibreNMS;
-- the NetCmd notifications of the next lots (syslog alerts, background export ready).
+| Provider | Use | Setup |
+| --- | --- | --- |
+| Microsoft 365 (Graph) | Microsoft 365 tenants | script `netcmd-m365-setup.ps1`, then paste one block |
+| SMTP server | any SMTP server or internal relay | server, security, port, from, user / password |
+| Gmail | Gmail account with 2-Step Verification | address + app password |
 
-One Entra application per Microsoft 365 tenant (one per NetCmd server of a different customer).
-No LibreNMS file is modified.
+## Quick setup
 
-## 1. Sender mailbox
+1. **Microsoft 365 only** - on a Windows PC, as tenant administrator:
+   ```powershell
+   .\netcmd-m365-setup.ps1 -Sender netcmd@contoso.com -Name "NetCmd - <server>"
+   ```
+   The script creates (or reuses) the Entra application and its secret, the shared sender mailbox,
+   restricts the application to that mailbox (Exchange RBAC for Applications), checks it, and prints
+   one configuration block (also copied to the clipboard).
+2. NetCmd **Mail** page: *Send with* = the provider; for Microsoft 365 paste the block; set the
+   default recipients; **Save**; **Send test mail**.
+3. Same page, *LibreNMS alerts*: **Create LibreNMS transport** (tick *also use it for the alert rules
+   that have no notification yet* to connect the existing rules).
 
-Pick (or create) the mailbox NetCmd sends from, for example `netcmd@<domain>`: a user mailbox or,
-possibly, a shared mailbox (no licence). Note its primary SMTP address.
+That is all: no field to fill in LibreNMS.
 
-## 2. Entra application (Microsoft Entra admin center, Application Administrator or higher)
+## What "Create LibreNMS transport" does
 
-1. **Entra ID > App registrations > New registration**: name `NetCmd - <server>`, supported
-   account types *Accounts in this organizational directory only*, no redirect URI. Register.
-2. Note on the *Overview* page: **Application (client) ID** and **Directory (tenant) ID**.
-3. **Certificates & secrets**, one of:
-   - *Client secrets > New client secret*: description `netcmd`, expiry (note the date: the
-     connector stops at expiry). Copy the **Value** (shown once) - it is typed into NetCmd only.
-   - *Certificates > Upload certificate*: public certificate (`.cer`/`.pem`); the private key stays
-     on the NetCmd server (see 4). Preferred by Microsoft over a secret.
-4. Permission, one of the two models below.
+- creates (or updates) the LibreNMS **API** transport `NetCmd mail`, marked *default*, that posts
+  the alerts to `http://127.0.0.1:8090/api/notify` with the NetCmd token (generated if needed);
+  an API transport already pointing to NetCmd is reused instead of creating a second one;
+- on LibreNMS versions with *Alerts > Operations*: creates the operation `NetCmd mail` that sends
+  through this transport; select it in the alert rules (*Operation*), or let the checkbox attach it
+  to the rules that have none;
+- needs write access on the LibreNMS tables `alert_transports`, `alert_operations`,
+  `alert_operation_segments`, `alert_operation_transport_map` and on `alert_rules.alert_operation_id`
+  for the NetCmd database account (granted by `install-netcmd.sh` v19.6).
 
-### Model A - simple (tenant-wide)
+Disable *Settings > Alerting > Email Options > Enable email alerting*: otherwise LibreNMS also tries
+its own mail for every alert.
 
-**API permissions > Add a permission > Microsoft Graph > Application permissions > Mail > Mail.Send**,
-then **Grant admin consent for <tenant>**. The application can then send as **any** mailbox of
-the tenant: keep the secret / key protected.
+## Microsoft 365 details
 
-### Model B - restricted to the sender mailbox (recommended)
+- Sign-in of the script: Microsoft Graph by device code (link + code in the browser), Exchange
+  Online with `-DisableWAM`. If a Windows window *Stay signed in to all your apps* appears, untick
+  *Allow my organization to manage my device* and choose *No, sign in to this app only*, otherwise
+  the PC is registered in the tenant.
+- Rights of the administrator: Application Administrator (Entra ID) and Organization Management
+  (Exchange Online).
+- The application has **no** `Mail.Send` permission in Entra ID: Entra and Exchange grants add up,
+  an Entra grant would allow every mailbox. The script warns if one exists.
+- Exchange may need 30 minutes to 2 hours to apply a new RBAC assignment (`ErrorAccessDenied` in
+  the Mail log meanwhile).
+- Secret validity: 24 months by default (`-SecretMonths`). To renew: run the script again (it reuses
+  the application, mailbox and RBAC and adds a new secret), paste the new block, test, then delete the
+  old secret in Entra ID.
+- Errors shown as returned by Microsoft: `AADSTS7000215` (secret ID pasted instead of the secret
+  value), `AADSTS700016` (wrong client or tenant ID), `ErrorAccessDenied` (no RBAC grant yet).
 
-Exchange Online RBAC for Applications (replaces the Application Access Policies). Do **not** grant
-`Mail.Send` in Entra (or remove it and its admin consent): Entra and Exchange grants add up, an Entra
-grant would cancel the restriction. Exchange PowerShell, Organization Management role group:
+### Manual alternative (no script)
 
-```powershell
-Connect-ExchangeOnline
-# IDs from Entra ID > Enterprise applications > NetCmd - <server> (NOT from App registrations)
-$appId = "<Application ID>"
-$spId  = "<Object ID of the enterprise application>"
-New-ServicePrincipal -AppId $appId -ObjectId $spId -DisplayName "NetCmd - <server>"
-New-ManagementScope -Name "NetCmd sender" -RecipientRestrictionFilter "PrimarySmtpAddress -eq 'netcmd@<domain>'"
-New-ManagementRoleAssignment -App $spId -Role "Application Mail.Send" -CustomResourceScope "NetCmd sender"
-# Check: InScope True for the sender, False for any other mailbox
-Test-ServicePrincipalAuthorization -Identity $spId -Resource netcmd@<domain>
-Test-ServicePrincipalAuthorization -Identity $spId -Resource <another mailbox>
-```
+1. Entra ID > App registrations > New registration (single tenant); note the *Application
+   (client) ID* and *Directory (tenant) ID*; Certificates & secrets > New client secret: copy the
+   **Value** (not the Secret ID).
+2. Shared mailbox: `New-Mailbox -Shared -Name NetCmd -PrimarySmtpAddress netcmd@contoso.com`.
+3. Exchange Online PowerShell (`Connect-ExchangeOnline -DisableWAM`), with the **Object ID of the
+   enterprise application** (Entra ID > Enterprise applications, not App registrations):
+   ```powershell
+   New-ServicePrincipal -AppId <client ID> -ObjectId <enterprise app object ID> -DisplayName "NetCmd"
+   New-ManagementScope -Name "NetCmd sender" -RecipientRestrictionFilter "PrimarySmtpAddress -eq 'netcmd@contoso.com'"
+   New-ManagementRoleAssignment -App <enterprise app object ID> -Role "Application Mail.Send" -CustomResourceScope "NetCmd sender"
+   Test-ServicePrincipalAuthorization -Identity <enterprise app object ID> -Resource netcmd@contoso.com
+   ```
+4. NetCmd Mail page: *Or enter the values one by one*.
 
-Microsoft documents a permission cache of 30 minutes to 2 hours: the first sends may be refused
-(`ErrorAccessDenied`) during that time.
+A certificate can replace the secret (fields *Certificate* and *Private key*):
+`openssl req -x509 -newkey rsa:2048 -nodes -days 730 -subj "/CN=netcmd" -keyout netcmd.key -out netcmd.crt`,
+upload `netcmd.crt` in the Entra application.
 
-## 3. Certificate (only for certificate authentication)
+## SMTP and Gmail details
 
-On the NetCmd server (or any machine with openssl):
+- SMTP: STARTTLS (587), SSL/TLS (465) or none (25, internal relay without authentication). Empty
+  user = no authentication.
+- Gmail: the account needs 2-Step Verification; create an app password in the Google account
+  (Security > App passwords) and enter it with the Gmail address. Google Workspace administrators
+  can block app passwords.
+- SMTP to Microsoft 365 with a password (smtp.office365.com) is not advised: Microsoft disables
+  Basic authentication for SMTP AUTH by default at the end of 2026. Use the Microsoft 365 provider.
 
-```bash
-openssl req -x509 -newkey rsa:2048 -nodes -days 730 -subj "/CN=netcmd-<server>" \
-  -keyout netcmd-m365.key -out netcmd-m365.crt
-```
+## Manual LibreNMS transport (other LibreNMS server, or no database rights)
 
-Upload `netcmd-m365.crt` in the Entra application (2.3). Paste the content of both files in NetCmd
-(4), then delete `netcmd-m365.key` from the disk.
+Values shown on the Mail page under *Manual setup*: Alerts > Alert Transports > Create alert
+transport, type **API**, method POST, *Send as form* unticked, URL `http://127.0.0.1:8090/api/notify`,
+headers = the `X-NetCmd-Token=...` line shown, body = the template shown, Auth fields empty.
 
-## 4. NetCmd (admin)
-
-**Mail** page (header link, admins only):
-
-| Field | Value |
-| --- | --- |
-| Tenant ID | Directory (tenant) ID |
-| Client ID | Application (client) ID |
-| Sender mailbox | primary SMTP address of 1 |
-| Authentication | Client secret or Certificate |
-| Client secret | secret Value (encrypted with `/etc/netcmd/cred.key`, never shown again) |
-| Certificate / Private key | PEM content (private key unencrypted, then encrypted with `cred.key`) |
-| Default recipients | LibreNMS alert recipients, separated by `;` or `,` |
-
-Save, then **Send test mail**. Errors are shown as returned by Microsoft, for example
-`AADSTS7000215` (wrong secret), `AADSTS700016` (wrong client or tenant ID), `ErrorAccessDenied`
-(no `Mail.Send` grant for this mailbox, or RBAC cache). Every attempt is in the **Mail log**
-(kept 90 days by default).
-
-## 5. LibreNMS alert transport
-
-1. NetCmd **Mail** page: **Generate notify token**; the ready-to-paste line `X-NetCmd-Token=...` is then shown in the *headers* row (admins only).
-2. LibreNMS **Alerts > Alert Transports > Create alert transport**, Transport type **API**:
-
-| Field | Value |
-| --- | --- |
-| API Method | `POST` (Send as form: unticked) |
-| API URL | `http://127.0.0.1:8090/api/notify` (NetCmd on the LibreNMS server) |
-| Options | empty = default recipients, or `to=a@domain.com;b@domain.com` |
-| headers | `X-NetCmd-Token=<token>` |
-| body | template below (also shown on the Mail page) |
-
-```
-title={{ $title }}
-severity={{ $severity }}
-state={{ $state }}
-hostname={{ $hostname }}
-sysName={{ $sysName }}
-timestamp={{ $timestamp }}
-rule={{ $name }}
----
-{{ $msg }}
-```
-
-3. Attach the transport to the alert rules (or mark it *Default*), then use **Test** on the
-   transport. Once the alerts arrive, the LibreNMS e-mail transport can be removed from the rules.
-
-`/api/notify` needs no NetCmd sign-in (token only), accepts this text body, a JSON body or a form,
-and is limited to 60 mails per minute (HTTP 429 above). Answers: 202 sent, 400 no valid recipient,
-403 token, 502 Microsoft refusal (detail in the Mail log).
-
-## 6. Maintenance
-
-- Secret expiry: create the new secret in Entra before the expiry, type it in NetCmd, test, then
-  delete the old one in Entra.
-- New `cred.key` (server rebuild): the stored secret / key can no longer be decrypted; the Mail page
-  shows it - type them again.
-- Revocation: delete the secret / certificate in Entra, or the application.
+`/api/notify` answers 202 sent, 400 no valid recipient, 403 token, 429 above 60 mails per minute,
+502 provider refusal (detail in the Mail log). Recipients: option `to=a@x.com;b@x.com` of the
+transport, otherwise the default recipients of the Mail page.

@@ -448,6 +448,15 @@ DEFAULT_SETTINGS = {
     "ipm_grace_l2": "120",        # minutes without a MAC on a port before 'absent' (at least 2 passes)
     "ipm_fresh": "0",             # Trace: database answer is up to date below this age (0 = interval)
     "ipm_retention": "365",       # days of closed history kept
+    "mail_provider": "m365",      # m365 | smtp | gmail
+    "smtp_host": "",
+    "smtp_port": "587",
+    "smtp_security": "starttls",  # starttls | ssl | none
+    "smtp_user": "",
+    "smtp_pass": "",              # encrypted with cred.key
+    "smtp_from": "",
+    "gmail_user": "",
+    "gmail_pass": "",             # app password, encrypted with cred.key
     "m365_tenant": "",            # Microsoft 365 connector (Graph sendMail, application permission Mail.Send)
     "m365_client": "",
     "m365_sender": "",
@@ -2085,6 +2094,242 @@ def m365_send(to_list, subject, body, source="netcmd", html=False):
     return False, "unknown error"
 
 
+# ---- SMTP and Gmail providers -----------------------------------------------
+GMAIL_HOST, GMAIL_PORT = "smtp.gmail.com", 587
+MAIL_PROVIDERS = (("m365", "Microsoft 365 (Graph)"), ("smtp", "SMTP server"), ("gmail", "Gmail (app password)"))
+
+
+def _dec(v):
+    try:
+        return cred_dec(v)
+    except Exception:
+        return ""
+
+
+def smtp_config(st=None):
+    """Effective SMTP settings for the smtp and gmail providers."""
+    st = st or get_settings()
+    if (st.get("mail_provider") or "m365") == "gmail":
+        u = st.get("gmail_user", "")
+        return {"host": GMAIL_HOST, "port": GMAIL_PORT, "security": "starttls", "user": u,
+                "password": _dec(st.get("gmail_pass", "")).replace(" ", ""), "from": u}
+    try:
+        port = int(st.get("smtp_port") or 0)
+    except ValueError:
+        port = 0
+    sec = st.get("smtp_security") or "starttls"
+    return {"host": st.get("smtp_host", ""), "port": port or {"ssl": 465, "none": 25}.get(sec, 587), "security": sec,
+            "user": st.get("smtp_user", ""), "password": _dec(st.get("smtp_pass", "")),
+            "from": st.get("smtp_from", "") or st.get("smtp_user", "")}
+
+
+def mail_missing(st=None):
+    """Settings still missing for the selected provider."""
+    st = st or get_settings()
+    prov = st.get("mail_provider") or "m365"
+    if prov == "m365":
+        return m365_missing(m365_config(st))
+    c = smtp_config(st)
+    if prov == "gmail":
+        return [n for n, ok in (("Gmail address", c["user"]), ("App password", c["password"])) if not ok]
+    miss = [n for n, ok in (("SMTP server", c["host"]), ("From address", c["from"])) if not ok]
+    if c["user"] and not c["password"]:
+        miss.append("SMTP password")
+    return miss
+
+
+def smtp_send(to_list, subject, body, source="netcmd"):
+    import smtplib
+    import ssl
+    from email.message import EmailMessage
+    from email.utils import formatdate, make_msgid
+    st = get_settings()
+    miss = mail_missing(st)
+    if miss:
+        err = "Mail not configured: " + ", ".join(miss)
+        mail_log(source, to_list, subject, "error", err)
+        return False, err
+    if not to_list:
+        mail_log(source, to_list, subject, "error", "no recipient")
+        return False, "no recipient"
+    c = smtp_config(st)
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = c["from"], ", ".join(to_list), subject
+    msg["Date"], msg["Message-ID"] = formatdate(localtime=True), make_msgid(domain=c["from"].split("@")[-1] or None)
+    msg.set_content(body)
+    try:
+        ctx = ssl.create_default_context()
+        if c["security"] == "ssl":
+            srv = smtplib.SMTP_SSL(c["host"], c["port"], timeout=30, context=ctx)
+        else:
+            srv = smtplib.SMTP(c["host"], c["port"], timeout=30)
+        with srv:
+            srv.ehlo()
+            if c["security"] == "starttls":
+                srv.starttls(context=ctx)
+                srv.ehlo()
+            if c["user"]:
+                srv.login(c["user"], c["password"])
+            srv.send_message(msg)
+    except smtplib.SMTPAuthenticationError as e:
+        err = "SMTP authentication refused: %s %s" % (e.smtp_code, (e.smtp_error or b"").decode("utf-8", "replace")[:300])
+        mail_log(source, to_list, subject, "error", err)
+        return False, err
+    except (smtplib.SMTPException, OSError) as e:
+        err = "SMTP error: %s" % e
+        mail_log(source, to_list, subject, "error", err)
+        return False, err
+    mail_log(source, to_list, subject, "sent")
+    return True, ""
+
+
+def mail_send(to_list, subject, body, source="netcmd"):
+    """Send through the provider selected on the Mail page."""
+    if (get_settings().get("mail_provider") or "m365") == "m365":
+        return m365_send(to_list, subject, body, source=source)
+    return smtp_send(to_list, subject, body, source=source)
+
+
+def parse_m365_block(text):
+    """Configuration block printed by netcmd-m365-setup.ps1 (JSON) or 'key=value' lines -> settings values."""
+    text = (text or "").strip()
+    data = {}
+    if text.startswith("{"):
+        try:
+            data = {str(k).lower(): str(v).strip() for k, v in json.loads(text).items()}
+        except (ValueError, AttributeError):
+            return None, "Configuration block not readable (JSON expected)."
+    else:
+        for ln in re.split(r"[\r\n;]+", text):
+            if "=" in ln:
+                k, v = ln.split("=", 1)
+                data[k.strip().lower()] = v.strip()
+    alias = {"tenantid": "tenant", "clientid": "client", "appid": "client", "client_secret": "secret",
+             "clientsecret": "secret", "from": "sender", "mailbox": "sender"}
+    data = {alias.get(k, k): v for k, v in data.items()}
+    miss = [k for k in ("tenant", "client", "sender", "secret") if not data.get(k)]
+    if miss:
+        return None, "Configuration block incomplete: missing %s." % ", ".join(miss)
+    return {"mail_provider": "m365", "m365_tenant": data["tenant"], "m365_client": data["client"],
+            "m365_sender": data["sender"], "m365_auth": "secret", "m365_secret": cred_enc(data["secret"])}, ""
+
+
+# ---- LibreNMS alert transport, created by NetCmd ----------------------------
+LNMS_TRANSPORT_NAME = "NetCmd mail"
+LNMS_OPERATION_NAME = "NetCmd mail"
+
+
+def notify_token_ensure():
+    """Return the notify token, creating one if needed."""
+    st = get_settings()
+    tok = _dec(st.get("notify_token_enc", "")) if st.get("notify_token_enc") else ""
+    if tok and hashlib.sha256(tok.encode()).hexdigest() == st.get("notify_token"):
+        return tok
+    tok = secrets.token_urlsafe(32)
+    save_settings({"notify_token": hashlib.sha256(tok.encode()).hexdigest(), "notify_token_enc": cred_enc(tok)})
+    return tok
+
+
+def lnms_transport_config(token):
+    return {"api-method": "POST", "api-as-form": None, "api-url": "http://127.0.0.1:%s/api/notify" % PORT,
+            "api-options": None, "api-headers": "X-NetCmd-Token=" + token,
+            "api-body": NOTIFY_BODY_TEMPLATE, "api-auth-username": None, "api-auth-password": None}
+
+
+def _is_netcmd_transport(row):
+    try:
+        cfg = json.loads(row.get("transport_config") or "{}")
+    except ValueError:
+        return False
+    return row.get("transport_type") == "api" and "/api/notify" in str(cfg.get("api-url", "")) \
+        and ":%s/" % PORT in str(cfg.get("api-url", ""))
+
+
+def lnms_transport_status():
+    """(transport row or None, operation id or None, rules without notification, error)."""
+    try:
+        conn = lnms_db()
+    except Exception as e:
+        return None, None, None, "LibreNMS database not reachable: %s" % e
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT transport_id, transport_name, transport_type, is_default, transport_config FROM alert_transports")
+            tr = next((r for r in cur.fetchall() if _is_netcmd_transport(r)), None)
+            op_id, free = None, None
+            cur.execute("SHOW TABLES LIKE 'alert_operations'")
+            if cur.fetchone() and tr:
+                cur.execute("SELECT DISTINCT s.alert_operation_id AS id FROM alert_operation_segments s "
+                            "JOIN alert_operation_transport_map m ON m.segment_id = s.id "
+                            "WHERE m.target_type = 'single' AND m.transport_or_group_id = %s", (tr["transport_id"],))
+                r = cur.fetchone()
+                op_id = r["id"] if r else None
+                try:
+                    cur.execute("SELECT COUNT(*) AS n FROM alert_rules WHERE alert_operation_id IS NULL AND disabled = 0")
+                    free = cur.fetchone()["n"]
+                except Exception:
+                    free = None
+        return tr, op_id, free, ""
+    except Exception as e:
+        return None, None, None, "LibreNMS database: %s" % e
+    finally:
+        conn.close()
+
+
+def lnms_transport_create(attach_rules=False):
+    """Create or update the NetCmd API transport (default transport) and, on LibreNMS versions with
+    alert operations, an operation 'NetCmd mail' that sends through it. Return (message, error)."""
+    token = notify_token_ensure()
+    cfg = json.dumps(lnms_transport_config(token))
+    done = []
+    try:
+        conn = lnms_db()
+    except Exception as e:
+        return "", "LibreNMS database not reachable: %s" % e
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT transport_id, transport_name, transport_type, transport_config FROM alert_transports")
+            tr = next((r for r in cur.fetchall() if _is_netcmd_transport(r)), None)
+            if tr:
+                tid = tr["transport_id"]
+                cur.execute("UPDATE alert_transports SET transport_config = %s, is_default = 1 WHERE transport_id = %s",
+                            (cfg, tid))
+                done.append("transport '%s' updated" % tr["transport_name"])
+            else:
+                cur.execute("INSERT INTO alert_transports (transport_name, transport_type, is_default, transport_config) "
+                            "VALUES (%s, 'api', 1, %s)", (LNMS_TRANSPORT_NAME, cfg))
+                tid = cur.lastrowid
+                done.append("transport '%s' created" % LNMS_TRANSPORT_NAME)
+            cur.execute("SHOW TABLES LIKE 'alert_operations'")
+            if cur.fetchone():
+                cur.execute("SELECT DISTINCT s.alert_operation_id AS id FROM alert_operation_segments s "
+                            "JOIN alert_operation_transport_map m ON m.segment_id = s.id "
+                            "WHERE m.target_type = 'single' AND m.transport_or_group_id = %s", (tid,))
+                r = cur.fetchone()
+                if r:
+                    op_id = r["id"]
+                else:
+                    cur.execute("INSERT INTO alert_operations (name, default_operation_step_duration_seconds, "
+                                "notifications_suppressed) VALUES (%s, NULL, 0)", (LNMS_OPERATION_NAME,))
+                    op_id = cur.lastrowid
+                    cur.execute("INSERT INTO alert_operation_segments (alert_operation_id, position, operation_phase, "
+                                "escalation_step_from, escalation_step_to, start_in_seconds, step_duration_seconds) "
+                                "VALUES (%s, 0, 'problem', 1, NULL, 0, 0)", (op_id,))
+                    seg = cur.lastrowid
+                    cur.execute("INSERT INTO alert_operation_transport_map (segment_id, transport_or_group_id, target_type) "
+                                "VALUES (%s, %s, 'single')", (seg, tid))
+                    done.append("operation '%s' created" % LNMS_OPERATION_NAME)
+                if attach_rules:
+                    n = cur.execute("UPDATE alert_rules SET alert_operation_id = %s WHERE alert_operation_id IS NULL", (op_id,))
+                    done.append("%d alert rule(s) now notify through it" % n)
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        return "", "LibreNMS not updated (%s). Run the NetCmd installer again to grant the rights, or use the manual setup below." % e
+    finally:
+        conn.close()
+    return "LibreNMS: " + ", ".join(done) + ".", ""
+
+
 ALERT_STATES = {"0": "RECOVERED", "1": "ALERT", "2": "ACKNOWLEDGED", "3": "WORSE", "4": "BETTER"}
 
 
@@ -3622,50 +3867,85 @@ DEVICES = """
 
 
 MAIL_PAGE = """
-<h2>Mail - Microsoft 365 connector</h2>
+<h2>Mail</h2>
 {% if msg %}<div class="card {{ 'err' if err else 'ok' }}">{{ msg }}</div>{% endif %}
-<form method="post" class="card" style="max-width:900px" autocomplete="off">
- <input type="hidden" name="action" value="save">
- <p class="mut">Mail is sent with Microsoft Graph (sendMail, application permission Mail.Send, admin consent). Status:
- {% if missing %}<b style="color:var(--err)">not configured</b> - missing: {{ missing|join(', ') }}{% else %}<b style="color:var(--ok)">configured</b>{% endif %}</p>
- <div class="grid">
-  <div><label>Tenant ID (directory ID)</label><input type="text" name="m365_tenant" value="{{ st.m365_tenant }}" placeholder="00000000-0000-0000-0000-000000000000"></div>
-  <div><label>Client ID (application ID)</label><input type="text" name="m365_client" value="{{ st.m365_client }}"></div>
-  <div><label>Sender mailbox (user principal name)</label><input type="text" name="m365_sender" value="{{ st.m365_sender }}" placeholder="netcmd@domain.com"></div>
-  <div><label>Authentication</label><select name="m365_auth"><option value="secret" {{ 'selected' if st.m365_auth != 'cert' }}>Client secret</option><option value="cert" {{ 'selected' if st.m365_auth == 'cert' }}>Certificate</option></select></div>
-  <div><label>Client secret {% if st.m365_secret %}(stored, leave empty to keep){% endif %}</label><input type="password" name="m365_secret" value="" autocomplete="new-password"></div>
-  <div></div>
- </div>
- <label>Certificate (public, PEM) - for certificate authentication</label>
- <textarea name="m365_cert" rows="4" style="min-height:0" placeholder="-----BEGIN CERTIFICATE-----">{{ st.m365_cert }}</textarea>
- <label>Private key (PEM, unencrypted) {% if st.m365_key %}(stored, leave empty to keep){% endif %}</label>
- <textarea name="m365_key" rows="3" style="min-height:0" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
- <h3>LibreNMS alerts</h3>
- <div class="grid">
-  <div><label>Default recipients (separated by ; or ,)</label><input type="text" name="notify_to" value="{{ st.notify_to }}"></div>
-  <div><label>Subject prefix</label><input type="text" name="notify_prefix" value="{{ st.notify_prefix }}"></div>
-  <div><label>Mail log kept (days)</label><input type="text" name="mail_log_days" value="{{ st.mail_log_days }}"></div>
- </div>
- <div class="bar"><button type="submit">Save</button></div>
-</form>
-<form method="post" class="card" style="max-width:900px">
- <input type="hidden" name="action" value="test">
- <h3>Send test mail</h3>
- <div class="bar"><input type="text" name="test_to" value="{{ test_to }}" placeholder="recipient@domain.com" style="min-width:320px"><button type="submit">Send test mail</button></div>
-</form>
 <div class="card" style="max-width:900px">
- <h3>LibreNMS alert transport (replaces the LibreNMS SMTP mail)</h3>
- <p class="mut">LibreNMS: Alerts > Alert Transports > Create alert transport, Transport type <b>API</b>, with these values; then attach the transport to the alert rules (or make it the default transport).</p>
+ <h3>1. Sending</h3>
+ <p>Status: {% if missing %}<b style="color:var(--err)">not configured</b> - missing: {{ missing|join(', ') }}{% else %}<b style="color:var(--ok)">ready</b> ({{ provider_label }}){% endif %}</p>
+ <form method="post" autocomplete="off">
+  <input type="hidden" name="action" value="save">
+  <label>Send with</label>
+  <select name="mail_provider" id="mprov" onchange="mprovShow()">
+   {% for k, lbl in providers %}<option value="{{ k }}" {{ 'selected' if st.mail_provider == k }}>{{ lbl }}</option>{% endfor %}
+  </select>
+  <div class="mp" data-p="m365">
+   <label>Paste the configuration block printed by netcmd-m365-setup.ps1</label>
+   <textarea name="m365_block" rows="3" style="min-height:0" placeholder='{"tenant":"...","client":"...","sender":"...","secret":"..."}'></textarea>
+   <details style="margin-top:8px"><summary>Or enter the values one by one</summary>
+    <div class="grid">
+     <div><label>Tenant ID</label><input type="text" name="m365_tenant" value="{{ st.m365_tenant }}"></div>
+     <div><label>Client ID (application ID)</label><input type="text" name="m365_client" value="{{ st.m365_client }}"></div>
+     <div><label>Sender mailbox</label><input type="text" name="m365_sender" value="{{ st.m365_sender }}"></div>
+     <div><label>Authentication</label><select name="m365_auth"><option value="secret" {{ 'selected' if st.m365_auth != 'cert' }}>Client secret</option><option value="cert" {{ 'selected' if st.m365_auth == 'cert' }}>Certificate</option></select></div>
+     <div><label>Client secret value {% if st.m365_secret %}(stored, empty = keep){% endif %}</label><input type="password" name="m365_secret" value="" autocomplete="new-password"></div>
+    </div>
+    <label>Certificate (PEM)</label><textarea name="m365_cert" rows="3" style="min-height:0">{{ st.m365_cert }}</textarea>
+    <label>Private key (PEM, unencrypted) {% if st.m365_key %}(stored, empty = keep){% endif %}</label><textarea name="m365_key" rows="2" style="min-height:0"></textarea>
+   </details>
+  </div>
+  <div class="mp" data-p="smtp">
+   <div class="grid">
+    <div><label>SMTP server</label><input type="text" name="smtp_host" value="{{ st.smtp_host }}" placeholder="mail.domain.com"></div>
+    <div><label>Security / port</label><select name="smtp_security">
+      <option value="starttls" {{ 'selected' if st.smtp_security == 'starttls' }}>STARTTLS (587)</option>
+      <option value="ssl" {{ 'selected' if st.smtp_security == 'ssl' }}>SSL/TLS (465)</option>
+      <option value="none" {{ 'selected' if st.smtp_security == 'none' }}>None (25, internal relay)</option></select></div>
+    <div><label>Port (empty = default of the security)</label><input type="text" name="smtp_port" value="{{ st.smtp_port }}"></div>
+    <div><label>From address</label><input type="text" name="smtp_from" value="{{ st.smtp_from }}" placeholder="netcmd@domain.com"></div>
+    <div><label>User (empty = no authentication)</label><input type="text" name="smtp_user" value="{{ st.smtp_user }}"></div>
+    <div><label>Password {% if st.smtp_pass %}(stored, empty = keep){% endif %}</label><input type="password" name="smtp_pass" value="" autocomplete="new-password"></div>
+   </div>
+  </div>
+  <div class="mp" data-p="gmail">
+   <p class="mut">Gmail account with 2-Step Verification, app password created in the Google account (Security > App passwords). Server smtp.gmail.com:587 STARTTLS.</p>
+   <div class="grid">
+    <div><label>Gmail address</label><input type="text" name="gmail_user" value="{{ st.gmail_user }}"></div>
+    <div><label>App password (16 letters) {% if st.gmail_pass %}(stored, empty = keep){% endif %}</label><input type="password" name="gmail_pass" value="" autocomplete="new-password"></div>
+   </div>
+  </div>
+  <div class="grid">
+   <div><label>Default recipients (separated by ; or ,)</label><input type="text" name="notify_to" value="{{ st.notify_to }}"></div>
+   <div><label>Subject prefix</label><input type="text" name="notify_prefix" value="{{ st.notify_prefix }}"></div>
+  </div>
+  <div class="bar"><button type="submit">Save</button></div>
+ </form>
+ <form method="post" class="bar" style="margin-top:10px">
+  <input type="hidden" name="action" value="test">
+  <input type="text" name="test_to" value="{{ test_to or st.notify_to }}" placeholder="recipient@domain.com" style="min-width:320px"><button type="submit">Send test mail</button>
+ </form>
+</div>
+<div class="card" style="max-width:900px">
+ <h3>2. LibreNMS alerts</h3>
+ {% if lnms_err %}<p style="color:var(--err)">{{ lnms_err }}</p>
+ {% elif lnms_tr %}<p>Transport <b>{{ lnms_tr.transport_name }}</b> in LibreNMS{% if lnms_tr.is_default %} (default){% endif %}{% if lnms_op %}, operation <b>NetCmd mail</b> (id {{ lnms_op }}): select it in Alerts > Alert Rules > rule > Operation{% endif %}.{% if lnms_free %} {{ lnms_free }} enabled alert rule(s) have no notification yet.{% endif %}</p>
+ {% else %}<p>No NetCmd transport in LibreNMS yet.</p>{% endif %}
+ <form method="post">
+  <input type="hidden" name="action" value="lnms">
+  <label style="font-weight:400"><input type="checkbox" name="attach" value="1" {{ 'checked' if not lnms_tr }}> also use it for the alert rules that have no notification yet</label>
+  <div class="bar"><button type="submit">{{ 'Update' if lnms_tr else 'Create' }} LibreNMS transport</button></div>
+ </form>
+ <details style="margin-top:8px"><summary>Manual setup (other LibreNMS server, or no database rights)</summary>
  <table>
   <tr><th>Field</th><th>Value</th></tr>
+  <tr><td>Transport type</td><td>API</td></tr>
   <tr><td>API Method</td><td><code>POST</code> (Send as form: unticked)</td></tr>
   <tr><td>API URL</td><td><code style="user-select:all">{{ notify_url }}</code></td></tr>
-  <tr><td>Options</td><td>empty = default recipients above, or <code>to=a@domain.com;b@domain.com</code></td></tr>
-  <tr><td>headers</td><td>{% if notify_header %}<code style="user-select:all">{{ notify_header }}</code> (copy this whole line){% elif st.notify_token %}<b>token created by an earlier version and not readable: generate a new one below</b>{% else %}<b>no token yet: click "Generate notify token" below</b>{% endif %}</td></tr>
+  <tr><td>Options</td><td>empty = default recipients, or <code>to=a@domain.com;b@domain.com</code></td></tr>
+  <tr><td>headers</td><td>{% if notify_header %}<code style="user-select:all">{{ notify_header }}</code>{% else %}created with the first transport or token{% endif %}</td></tr>
   <tr><td>body</td><td><pre style="margin:0;user-select:all">{{ body_template }}</pre></td></tr>
  </table>
- <form method="post" style="margin-top:8px" {% if notify_header %}onsubmit="return confirm('Generate a new notify token? The current one stops working.')"{% endif %}>
-  <input type="hidden" name="action" value="token"><button type="submit" class="sec">Generate {{ 'a new ' if notify_header else '' }}notify token</button></form>
+ <form method="post" style="margin-top:8px"><input type="hidden" name="action" value="token"><button type="submit" class="sec">Generate a new notify token</button> (then update the transport)</form>
+ </details>
 </div>
 <div class="card">
  <h3>Mail log (last 200)</h3>
@@ -3675,6 +3955,10 @@ MAIL_PAGE = """
  {% else %}<tr><td colspan="6" class="mut">No mail sent yet.</td></tr>{% endfor %}
  </table>
 </div>
+<script>
+function mprovShow(){var v=document.getElementById('mprov').value;document.querySelectorAll('.mp').forEach(function(d){d.style.display=d.getAttribute('data-p')===v?'':'none';});}
+mprovShow();
+</script>
 """
 
 NOTIFY_BODY_TEMPLATE = """title={{ $title }}
@@ -3923,63 +4207,77 @@ def logo():
 
 @app.route("/mail", methods=["GET", "POST"])
 def mail_page():
-    msg, err, new_token, test_to = "", False, "", ""
+    msg, err, test_to = "", False, ""
     if request.method == "POST":
         action = request.form.get("action", "")
+        f = request.form
         if action == "save":
-            vals = {k: " ".join(request.form.get(k, "").split()) for k in ("m365_tenant", "m365_client", "m365_sender", "notify_prefix")
-                    if k in request.form}
-            vals["m365_auth"] = "cert" if request.form.get("m365_auth") == "cert" else "secret"
-            good, bad = parse_recipients(request.form.get("notify_to", ""))
-            vals["notify_to"] = "; ".join(good)
-            try:
-                vals["mail_log_days"] = str(max(1, min(3650, int(request.form.get("mail_log_days", "")))))
-            except ValueError:
-                vals["mail_log_days"] = DEFAULT_SETTINGS["mail_log_days"]
-            cert = request.form.get("m365_cert", "").strip()
-            if cert and "BEGIN CERTIFICATE" not in cert:
-                msg, err = "Certificate not saved: PEM text expected (-----BEGIN CERTIFICATE-----).", True
-            else:
-                vals["m365_cert"] = cert
-            secret = request.form.get("m365_secret", "")
-            if secret.strip():
-                vals["m365_secret"] = cred_enc(secret.strip())
-            key = request.form.get("m365_key", "").strip()
+            vals = {k: " ".join(f.get(k, "").split()) for k in
+                    ("m365_tenant", "m365_client", "m365_sender", "notify_prefix", "smtp_host", "smtp_port", "smtp_from",
+                     "smtp_user", "gmail_user") if k in f}
+            prov = f.get("mail_provider", "m365")
+            vals["mail_provider"] = prov if prov in dict(MAIL_PROVIDERS) else "m365"
+            if "m365_auth" in f:
+                vals["m365_auth"] = "cert" if f.get("m365_auth") == "cert" else "secret"
+            if "smtp_security" in f:
+                vals["smtp_security"] = f.get("smtp_security") if f.get("smtp_security") in ("starttls", "ssl", "none") else "starttls"
+            if "notify_to" in f:
+                good, bad = parse_recipients(f.get("notify_to", ""))
+                vals["notify_to"] = "; ".join(good)
+                if bad:
+                    msg, err = "Ignored invalid addresses: %s. " % ", ".join(bad), True
+            for k in ("m365_secret", "smtp_pass", "gmail_pass"):
+                if f.get(k, "").strip():
+                    vals[k] = cred_enc(f.get(k).strip())
+            cert = f.get("m365_cert", "").strip()
+            if "m365_cert" in f:
+                if cert and "BEGIN CERTIFICATE" not in cert:
+                    msg, err = msg + "Certificate not saved: PEM text expected. ", True
+                else:
+                    vals["m365_cert"] = cert
+            key = f.get("m365_key", "").strip()
             if key:
                 if "PRIVATE KEY" not in key or "ENCRYPTED" in key:
-                    msg, err = "Private key not saved: unencrypted PEM private key expected.", True
+                    msg, err = msg + "Private key not saved: unencrypted PEM expected. ", True
                 else:
                     vals["m365_key"] = cred_enc(key)
+            block = f.get("m365_block", "").strip()
+            if block:
+                bv, berr = parse_m365_block(block)
+                if berr:
+                    msg, err = msg + berr + " ", True
+                else:
+                    vals.update(bv)
+                    msg += "Configuration block applied. "
             save_settings(vals)
-            if bad:
-                msg, err = "Saved. Ignored invalid addresses: %s" % ", ".join(bad), True
-            elif not err:
-                msg = "Saved."
+            msg = (msg + "Saved.").strip()
         elif action == "test":
-            test_to = request.form.get("test_to", "").strip()
+            test_to = f.get("test_to", "").strip()
             good, bad = parse_recipients(test_to)
             if not good or bad:
                 msg, err = "Enter one or more valid addresses.", True
             else:
-                ok, e = m365_send(good, "NetCmd test mail", "Test mail sent by NetCmd v%s from %s.\n\n-- \n%s" % (
-                    APP_VERSION, request.host, EXPORT_MARK),
-                    source="test (%s)" % (g.get("user") or {}).get("name", "-"))
+                ok, e = mail_send(good, "NetCmd test mail", "Test mail sent by NetCmd v%s from %s.\n\n-- \n%s" % (
+                    APP_VERSION, request.host, EXPORT_MARK), source="test (%s)" % (g.get("user") or {}).get("name", "-"))
                 msg, err = ("Test mail sent to %s." % ", ".join(good), False) if ok else ("Test mail failed: %s" % e, True)
+        elif action == "lnms":
+            msg, e = lnms_transport_create(attach_rules=f.get("attach") == "1")
+            if e:
+                msg, err = e, True
         elif action == "token":
-            new_token = secrets.token_urlsafe(32)
-            save_settings({"notify_token": hashlib.sha256(new_token.encode()).hexdigest(), "notify_token_enc": cred_enc(new_token)})
-            msg = "Notify token generated: copy the headers line below into the LibreNMS transport."
+            tok = secrets.token_urlsafe(32)
+            save_settings({"notify_token": hashlib.sha256(tok.encode()).hexdigest(), "notify_token_enc": cred_enc(tok)})
+            msg = "New notify token: click 'Update LibreNMS transport' (or update the transport header by hand)."
     st = get_settings()
     with db() as conn:
         rows = [dict(r) for r in conn.execute("SELECT * FROM mail_log ORDER BY id DESC LIMIT 200").fetchall()]
-    notify_url = "http://127.0.0.1:%s/api/notify" % PORT
-    try:
-        notify_header = "X-NetCmd-Token=" + cred_dec(st.get("notify_token_enc", "")) if st.get("notify_token_enc") else ""
-    except Exception:
-        notify_header = ""
-    return page("Mail", MAIL_PAGE, st=st, msg=msg, err=err, new_token=new_token, test_to=test_to, log=rows,
-                missing=m365_missing(m365_config(st)), notify_url=notify_url, notify_header=notify_header, body_template=NOTIFY_BODY_TEMPLATE,
-                user=g.get("user"))
+    tok = _dec(st.get("notify_token_enc", "")) if st.get("notify_token_enc") else ""
+    tr, op_id, free, lerr = lnms_transport_status()
+    return page("Mail", MAIL_PAGE, st=st, msg=msg, err=err, test_to=test_to, log=rows, providers=MAIL_PROVIDERS,
+                provider_label=dict(MAIL_PROVIDERS).get(st.get("mail_provider") or "m365"),
+                missing=mail_missing(st), notify_url="http://127.0.0.1:%s/api/notify" % PORT,
+                notify_header=("X-NetCmd-Token=" + tok) if tok else "", body_template=NOTIFY_BODY_TEMPLATE,
+                lnms_tr=tr, lnms_op=op_id, lnms_free=free, lnms_err=lerr, user=g.get("user"))
 
 
 @app.route("/api/notify", methods=["POST"])
@@ -4009,7 +4307,7 @@ def api_notify():
     if not good:
         return jsonify({"ok": False, "error": "no valid recipient (option to= or default recipients)"}), 400
     subject, body = notify_mail(fields, body_msg)
-    ok, e = m365_send(good, subject, body, source="librenms alert")
+    ok, e = mail_send(good, subject, body, source="librenms alert")
     if not ok:
         return jsonify({"ok": False, "error": e}), 502
     return jsonify({"ok": True, "recipients": good}), 202
@@ -5197,6 +5495,13 @@ EOF_SQL
     mysql -e "GRANT SELECT ON \`$LNMS_DB\`.\`$T\` TO 'netcmd_ro'@'localhost'" 2>/dev/null \
       || echo "WARNING: table $T not granted (missing in this LibreNMS version?)"
   done
+  # v19.6: NetCmd creates its LibreNMS alert transport (Mail page > Create LibreNMS transport)
+  for T in alert_transports alert_operations alert_operation_segments alert_operation_transport_map; do
+    mysql -e "GRANT SELECT, INSERT, UPDATE ON \`$LNMS_DB\`.\`$T\` TO 'netcmd_ro'@'localhost'" 2>/dev/null \
+      || echo "NOTE: table $T not granted (not in this LibreNMS version)"
+  done
+  mysql -e "GRANT SELECT, UPDATE (alert_operation_id) ON \`$LNMS_DB\`.\`alert_rules\` TO 'netcmd_ro'@'localhost'" 2>/dev/null \
+    || mysql -e "GRANT SELECT ON \`$LNMS_DB\`.\`alert_rules\` TO 'netcmd_ro'@'localhost'" 2>/dev/null || true
   mysql -e "FLUSH PRIVILEGES"
 fi
 
