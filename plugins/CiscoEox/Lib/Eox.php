@@ -37,6 +37,7 @@ C1000-|2025-04-30|2028-04-30|2030-04-30|https://www.cisco.com/c/en/us/products/c
 WS-C2960X-|2022-10-31|2027-10-31|2027-10-31|https://www.cisco.com/c/en/us/products/collateral/switches/catalyst-2960-x-series-switches/eos-eol-notice-c51-744432.html
 WS-C2960G-24TC-L|2012-07-31||2017-07-31|https://www.cisco.com/c/en/us/products/collateral/switches/catalyst-2960-series-switches/end_of_life_c51-674040.html
 WS-C3750X-48PF-E|2016-10-30|2019-10-30|2021-10-31|https://www.cisco.com/c/en/us/products/collateral/switches/catalyst-3560-x-series-switches/eos-eol-notice-c51-736139.html
+WS-C3560CG-8PC-S|2016-10-30|2019-10-30|2021-10-31|https://www.cisco.com/c/en/us/products/collateral/switches/catalyst-3560-c-series-switches/eos-eol-notice-c51-736180.html
 C9200-||||https://www.cisco.com/c/en/us/products/switches/catalyst-9200-series-switches/eos-eol-notice-listing.html|none|2026-10-06
 C9300-||||https://www.cisco.com/c/en/us/products/switches/catalyst-9300-series-switches/eos-eol-notice-listing.html|none|2026-10-06
 TXT;
