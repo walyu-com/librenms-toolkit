@@ -4980,9 +4980,15 @@ SL_SETUP_DEVICES = [
      "note": "logging trap sets the highest severity sent (informational = 0 to 6). Test: send log 6 netcmd test.",
      "src": "https://www.cisco.com/c/en/us/td/docs/routers/sdwan/command/iosxe/qualified-cli-command-reference-guide/m-logging-commands.html"},
     {"title": "Cisco Catalyst 1300 / CBS 250-350",
-     "cli": "configure\n logging host SERVER severity informational description NetCmd\nend\nwrite memory",
+     "cli": "configure\n logging host SERVER severity informational description NetCmd\nend\ncopy running-config startup-config",
      "note": "Optional: port (default 514), facility (default local7). show syslog-servers lists the servers.",
      "src": "https://www.cisco.com/c/en/us/td/docs/switches/campus-lan-switches-access/Catalyst-1200-and-1300-Switches/cli/C1300-cli/syslog-commands.html"},
+    {"title": "MikroTik RouterOS 6",
+     "cli": "/system logging action set remote remote=SERVER remote-port=514 bsd-syslog=yes\n"
+            "/system logging add topics=info action=remote\n/system logging add topics=warning action=remote\n"
+            "/system logging add topics=error action=remote\n/system logging add topics=critical action=remote",
+     "note": "Optional: src-address=<router address known to LibreNMS> on the remote action.",
+     "src": "https://wiki.mikrotik.com/wiki/Log"},
     {"title": "MikroTik RouterOS 7",
      "cli": "/system/logging/action/set remote remote=SERVER remote-log-format=syslog\n"
             "/system/logging/add topics=info action=remote\n/system/logging/add topics=warning action=remote\n"
