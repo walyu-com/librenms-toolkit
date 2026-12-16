@@ -121,6 +121,13 @@ LNMS_DB_SOCKET = os.environ.get("NETCMD_LNMS_DB_SOCKET", "")
 LNMS_DB_NAME = os.environ.get("NETCMD_LNMS_DB_NAME", "librenms")
 LNMS_DB_USER = os.environ.get("NETCMD_LNMS_DB_USER", "netcmd_ro")
 LNMS_DB_PASS = os.environ.get("NETCMD_LNMS_DB_PASS", "")
+SL_DB_NAME = os.environ.get("NETCMD_SL_DB_NAME", "netcmd_syslog")   # syslog store (MariaDB, v19.6)
+SL_DB_USER = os.environ.get("NETCMD_SL_DB_USER", "netcmd_sl")
+SL_DB_PASS = os.environ.get("NETCMD_SL_DB_PASS", "")
+SL_DB_SOCKET = os.environ.get("NETCMD_SL_DB_SOCKET", LNMS_DB_SOCKET)
+SL_DB_HOST = os.environ.get("NETCMD_SL_DB_HOST", LNMS_DB_HOST)
+SL_LISTEN = os.environ.get("NETCMD_SYSLOG_LISTEN", "127.0.0.1")
+SL_PORT = int(os.environ.get("NETCMD_SYSLOG_PORT", "5514"))
 CRED_KEY_FILE = os.environ.get("NETCMD_CRED_KEY", "/etc/netcmd/cred.key")
 OXIDIZED_CONFIG = os.environ.get("NETCMD_OXIDIZED_CONFIG", "/home/oxidized/.config/oxidized/config")
 APP_VERSION = "19.6"
@@ -422,6 +429,15 @@ DEFAULT_SETTINGS = {
     "ipm_grace_l2": "120",        # minutes without a MAC on a port before 'absent' (at least 2 passes)
     "ipm_fresh": "0",             # Trace: database answer is up to date below this age (0 = interval)
     "ipm_retention": "365",       # days of closed history kept
+    "sl_keep_0": "40",            # syslog retention in days per severity (0 emerg ... 7 debug)
+    "sl_keep_1": "40",
+    "sl_keep_2": "40",
+    "sl_keep_3": "40",
+    "sl_keep_4": "40",
+    "sl_keep_5": "20",
+    "sl_keep_6": "5",
+    "sl_keep_7": "1",
+    "sl_max_disk_pct": "25",      # syslog store limited to this share of the disk
     "mail_provider": "m365",      # m365 | smtp | gmail
     "smtp_host": "",
     "smtp_port": "587",
@@ -2188,6 +2204,493 @@ def parse_m365_block(text):
             "m365_sender": data["sender"], "m365_auth": "secret", "m365_secret": cred_enc(data["secret"])}, ""
 
 
+
+# ---------------------------------------------------------------------------
+# Syslog store (v19.6): rsyslog (UDP/TCP 514) -> netcmd-syslog (127.0.0.1:5514, JSON, octet-counted)
+# -> MariaDB netcmd_syslog. Table syslog_msgs partitioned by (reception day, severity): the purge
+# per severity is a DROP PARTITION, never a DELETE.
+# ---------------------------------------------------------------------------
+SEVERITIES = ("emerg", "alert", "crit", "err", "warning", "notice", "info", "debug")
+FACILITIES = ("kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv", "ftp",
+              "ntp", "audit", "alert", "clock", "local0", "local1", "local2", "local3", "local4", "local5", "local6",
+              "local7")
+SL_PART_AHEAD = 3          # days of partitions created in advance
+SL_MAINT_SECONDS = 900     # maintenance (partitions, purge, size limit, LibreNMS match)
+SL_FLUSH_SECONDS = 1.0
+SL_BATCH = 2000
+
+SL_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS syslog_sources (
+        id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+        ip VARCHAR(45) NOT NULL,
+        hostname VARCHAR(255) NOT NULL DEFAULT '',
+        device_id INT UNSIGNED NULL,
+        lnms_name VARCHAR(255) NOT NULL DEFAULT '',
+        first_seen DATETIME NOT NULL,
+        last_seen DATETIME NOT NULL,
+        msgs BIGINT UNSIGNED NOT NULL DEFAULT 0,
+        PRIMARY KEY (id),
+        UNIQUE KEY uk_ip (ip)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
+    """CREATE TABLE IF NOT EXISTS syslog_stats (
+        d DATE NOT NULL,
+        source_id INT UNSIGNED NOT NULL,
+        sev TINYINT UNSIGNED NOT NULL,
+        n INT UNSIGNED NOT NULL DEFAULT 0,
+        bytes BIGINT UNSIGNED NOT NULL DEFAULT 0,
+        PRIMARY KEY (d, source_id, sev)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
+    """CREATE TABLE IF NOT EXISTS syslog_meta (
+        k VARCHAR(64) NOT NULL,
+        v TEXT,
+        PRIMARY KEY (k)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""",
+)
+
+
+def sl_db():
+    import pymysql
+    kw = {"user": SL_DB_USER, "password": SL_DB_PASS, "database": SL_DB_NAME, "charset": "utf8mb4",
+          "cursorclass": pymysql.cursors.DictCursor, "connect_timeout": 5, "read_timeout": 300, "autocommit": True}
+    if SL_DB_SOCKET:
+        kw["unix_socket"] = SL_DB_SOCKET
+    else:
+        kw["host"] = SL_DB_HOST
+    return pymysql.connect(**kw)
+
+
+def sl_part_name(day, sev):
+    return "p%s_%d" % (day.strftime("%Y%m%d"), sev)
+
+
+def sl_parts_sql(days):
+    out = []
+    for day in days:
+        for sev in range(8):
+            out.append("PARTITION %s VALUES LESS THAN ('%s', %d)" % (sl_part_name(day, sev), day.isoformat(), sev + 1))
+    return out
+
+
+def sl_schema_init(conn):
+    """Create the tables; syslog_msgs with today's and the next days' partitions."""
+    from datetime import date
+    with conn.cursor() as cur:
+        for q in SL_SCHEMA:
+            cur.execute(q)
+        cur.execute("SHOW TABLES LIKE 'syslog_msgs'")
+        if not cur.fetchone():
+            today = date.today()
+            days = [today + timedelta(days=i) for i in range(SL_PART_AHEAD + 1)]
+            parts = ["PARTITION p_old VALUES LESS THAN ('%s', 0)" % today.isoformat()] + sl_parts_sql(days) + \
+                ["PARTITION p_max VALUES LESS THAN (MAXVALUE, MAXVALUE)"]
+            cur.execute("""CREATE TABLE syslog_msgs (
+                id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                d DATE NOT NULL,
+                sev TINYINT UNSIGNED NOT NULL,
+                received DATETIME(3) NOT NULL,
+                reported DATETIME NULL,
+                source_id INT UNSIGNED NOT NULL,
+                fac TINYINT UNSIGNED NOT NULL,
+                host VARCHAR(255) NOT NULL DEFAULT '',
+                program VARCHAR(64) NOT NULL DEFAULT '',
+                tag VARCHAR(128) NOT NULL DEFAULT '',
+                msg TEXT NOT NULL,
+                PRIMARY KEY (id, d, sev),
+                KEY k_received (received),
+                KEY k_source (source_id, received)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            PARTITION BY RANGE COLUMNS (d, sev) (%s)""" % ",\n".join(parts))
+
+
+def sl_partitions(conn):
+    """[(name, day or None, sev or None, rows, bytes)] of syslog_msgs."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT PARTITION_NAME AS name, TABLE_ROWS AS n, DATA_LENGTH + INDEX_LENGTH AS b "
+                    "FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'syslog_msgs' "
+                    "ORDER BY PARTITION_ORDINAL_POSITION")
+        out = []
+        for r in cur.fetchall():
+            m = re.match(r"^p(\d{8})_(\d)$", r["name"] or "")
+            day = datetime.strptime(m.group(1), "%Y%m%d").date() if m else None
+            out.append((r["name"], day, int(m.group(2)) if m else None, int(r["n"] or 0), int(r["b"] or 0)))
+        return out
+
+
+def sl_keep_days(st=None):
+    st = st or get_settings()
+    out = []
+    for sev in range(8):
+        try:
+            out.append(max(1, min(3650, int(st.get("sl_keep_%d" % sev) or DEFAULT_SETTINGS["sl_keep_%d" % sev]))))
+        except ValueError:
+            out.append(int(DEFAULT_SETTINGS["sl_keep_%d" % sev]))
+    return out
+
+
+def sl_maintenance(conn, st=None, now_day=None):
+    """Add the coming days' partitions, drop the expired ones, enforce the disk limit. Return a log list."""
+    from datetime import date
+    st = st or get_settings()
+    today = now_day or date.today()
+    log = []
+    parts = sl_partitions(conn)
+    days = sorted({p[1] for p in parts if p[1]})
+    last = days[-1] if days else today - timedelta(days=1)
+    want = [today + timedelta(days=i) for i in range(SL_PART_AHEAD + 1)]
+    new = [d for d in want if d > last]
+    with conn.cursor() as cur:
+        if new:
+            cur.execute("ALTER TABLE syslog_msgs REORGANIZE PARTITION p_max INTO (%s, "
+                        "PARTITION p_max VALUES LESS THAN (MAXVALUE, MAXVALUE))" % ", ".join(sl_parts_sql(new)))
+            log.append("partitions added up to %s" % new[-1].isoformat())
+        keep = sl_keep_days(st)
+        drop = [p[0] for p in parts if p[1] and p[1] < today - timedelta(days=keep[p[2]])]
+        if drop:
+            cur.execute("ALTER TABLE syslog_msgs DROP PARTITION %s" % ", ".join(drop))
+            log.append("%d expired partition(s) dropped" % len(drop))
+        # disk limit: oldest day first, least severe first; today is kept
+        try:
+            pct = max(1, min(90, int(st.get("sl_max_disk_pct") or 25)))
+        except ValueError:
+            pct = 25
+        cur.execute("SELECT @@datadir AS d")
+        datadir = cur.fetchone()["d"]
+        try:
+            stv = os.statvfs(datadir)
+            limit = stv.f_blocks * stv.f_frsize * pct // 100
+        except OSError:
+            limit = 0
+        if limit:
+            parts = sl_partitions(conn)
+            total = sum(p[4] for p in parts)
+            cand = sorted([p for p in parts if p[1] and p[1] < today and p[4] > 0], key=lambda p: (p[1], -p[2]))
+            dropped = []
+            while total > limit and cand:
+                p = cand.pop(0)
+                cur.execute("ALTER TABLE syslog_msgs DROP PARTITION %s" % p[0])
+                total -= p[4]
+                dropped.append(p[0])
+            if dropped:
+                log.append("disk limit %d%%: %d partition(s) dropped (%s ... %s)" % (pct, len(dropped), dropped[0], dropped[-1]))
+                sl_meta_set(conn, "last_size_drop", "%s %s" % (now(), ", ".join(dropped)))
+            # dropped day partitions must exist again for late messages: only past days are dropped, no re-creation needed
+    return log
+
+
+def sl_meta_set(conn, k, v):
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO syslog_meta (k, v) VALUES (%s, %s) ON DUPLICATE KEY UPDATE v = VALUES(v)", (k, str(v)))
+
+
+def sl_meta(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT k, v FROM syslog_meta")
+        return {r["k"]: r["v"] for r in cur.fetchall()}
+
+
+def _sl_ip_shared(ip):
+    """Loopback, unspecified, link-local addresses: never identify a device."""
+    try:
+        a = ipaddress.ip_address(str(ip))
+    except ValueError:
+        return False
+    return a.is_loopback or a.is_unspecified or a.is_link_local
+
+
+def sl_match_sources(conn):
+    """Link the syslog sources to the LibreNMS devices (main IP, hostname, or any IPv4 of the device)."""
+    try:
+        lc = lnms_db()
+    except Exception as e:
+        return "LibreNMS not reachable: %s" % e
+    ip2dev = {}
+    try:
+        with lc.cursor() as cur:
+            cur.execute("SELECT device_id, hostname, sysName, INET6_NTOA(ip) AS ip FROM devices")
+            devs = cur.fetchall()
+            for d in devs:
+                name = d["sysName"] or d["hostname"]
+                for key in (d["ip"], d["hostname"], d["sysName"]):
+                    if key:
+                        ip2dev.setdefault(str(key).lower(), (d["device_id"], name))
+            try:
+                cur.execute("SELECT p.device_id, a.ipv4_address AS ip FROM ipv4_addresses a JOIN ports p ON p.port_id = a.port_id")
+                names = {d["device_id"]: (d["sysName"] or d["hostname"]) for d in devs}
+                owners = collections.defaultdict(set)
+                for r in cur.fetchall():
+                    owners[r["ip"]].add(r["device_id"])
+                for ip, devset in owners.items():
+                    if len(devset) == 1 and not _sl_ip_shared(ip):   # same address on several devices: ambiguous
+                        dev = next(iter(devset))
+                        ip2dev.setdefault(ip, (dev, names.get(dev, "")))
+            except Exception:
+                pass
+    finally:
+        lc.close()
+    for k in [k for k in ip2dev if _sl_ip_shared(k)]:
+        del ip2dev[k]
+    n = 0
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, ip, hostname, device_id FROM syslog_sources")
+        for r in cur.fetchall():
+            m = ip2dev.get(r["ip"])
+            if not m and _sl_ip_shared(r["ip"]):   # this server itself: match its syslog hostname
+                m = ip2dev.get((r["hostname"] or "").lower())
+            dev, name = m if m else (None, "")
+            if dev != r["device_id"]:
+                cur.execute("UPDATE syslog_sources SET device_id = %s, lnms_name = %s WHERE id = %s", (dev, name or "", r["id"]))
+                n += 1
+    return "%d source(s) relinked" % n
+
+
+def _sl_parse_ts(v):
+    if not v:
+        return None
+    try:
+        t = datetime.fromisoformat(v)
+        if t.tzinfo is not None:
+            t = t.astimezone().replace(tzinfo=None)
+        return t.replace(microsecond=0)
+    except ValueError:
+        return None
+
+
+def sl_parse_record(raw, received):
+    """One JSON record from rsyslog -> row dict (or None)."""
+    try:
+        j = json.loads(raw)
+    except ValueError:
+        return None
+    try:
+        sev = max(0, min(7, int(j.get("sev", 6))))
+        fac = max(0, min(23, int(j.get("fac", 1))))
+    except (TypeError, ValueError):
+        sev, fac = 6, 1
+    ip = str(j.get("ip") or "").strip()[:45] or "unknown"
+    msg = str(j.get("msg") or "")
+    if msg.startswith(" "):
+        msg = msg[1:]   # rsyslog keeps the space that follows the tag
+    return {"d": received.date(), "sev": sev, "received": received, "reported": _sl_parse_ts(j.get("tr")),
+            "ip": ip, "fac": fac, "host": str(j.get("host") or "")[:255], "program": str(j.get("prog") or "")[:64],
+            "tag": str(j.get("tag") or "")[:128], "msg": msg}
+
+
+class SyslogWriter:
+    """Buffers the records and writes them in batches (sources created on the fly)."""
+
+    def __init__(self):
+        import queue
+        self.q = queue.Queue(maxsize=200000)
+        self.src = {}
+        self.stats = collections.Counter()
+        self.bytes = collections.Counter()
+        self.seen = {}
+        self.received = 0
+        self.written = 0
+        self.dropped = 0
+        self.conn = None
+
+    def put(self, rec):
+        try:
+            self.q.put_nowait(rec)
+            self.received += 1
+        except Exception:
+            self.dropped += 1
+
+    def _conn(self):
+        if self.conn is None:
+            self.conn = sl_db()
+        return self.conn
+
+    def _source_id(self, cur, rec):
+        sid = self.src.get(rec["ip"])
+        if sid:
+            return sid
+        cur.execute("INSERT INTO syslog_sources (ip, hostname, first_seen, last_seen) VALUES (%s, %s, %s, %s) "
+                    "ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id)",
+                    (rec["ip"], rec["host"], rec["received"].replace(microsecond=0), rec["received"].replace(microsecond=0)))
+        sid = cur.lastrowid
+        self.src[rec["ip"]] = sid
+        return sid
+
+    def flush(self, batch):
+        if not batch:
+            return
+        conn = self._conn()
+        with conn.cursor() as cur:
+            rows = []
+            for r in batch:
+                sid = self._source_id(cur, r)
+                rows.append((r["d"], r["sev"], r["received"], r["reported"], sid, r["fac"], r["host"], r["program"],
+                             r["tag"], r["msg"]))
+                self.stats[(r["d"], sid, r["sev"])] += 1
+                self.bytes[(r["d"], sid, r["sev"])] += len(r["msg"])
+                self.seen[sid] = r["received"].replace(microsecond=0)
+            cur.executemany("INSERT INTO syslog_msgs (d, sev, received, reported, source_id, fac, host, program, tag, msg) "
+                            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", rows)
+        self.written += len(batch)
+
+    def flush_stats(self):
+        if not self.stats:
+            return
+        conn = self._conn()
+        with conn.cursor() as cur:
+            cur.executemany("INSERT INTO syslog_stats (d, source_id, sev, n, bytes) VALUES (%s, %s, %s, %s, %s) "
+                            "ON DUPLICATE KEY UPDATE n = n + VALUES(n), bytes = bytes + VALUES(bytes)",
+                            [(k[0], k[1], k[2], v, self.bytes[k]) for k, v in self.stats.items()])
+            per_src = collections.Counter()
+            for k, v in self.stats.items():
+                per_src[k[1]] += v
+            cur.executemany("UPDATE syslog_sources SET last_seen = GREATEST(last_seen, %s), msgs = msgs + %s WHERE id = %s",
+                            [(self.seen[sid], n, sid) for sid, n in per_src.items()])
+        self.stats.clear()
+        self.bytes.clear()
+
+    def run(self):
+        import queue
+        last_stats = time.time()
+        while True:
+            batch = []
+            try:
+                batch.append(self.q.get(timeout=SL_FLUSH_SECONDS))
+                while len(batch) < SL_BATCH:
+                    batch.append(self.q.get_nowait())
+            except queue.Empty:
+                pass
+            try:
+                self.flush(batch)
+                if time.time() - last_stats >= 30:
+                    self.flush_stats()
+                    sl_meta_set(self._conn(), "heartbeat", "%s %d %d %d" % (now(), self.received, self.written, self.dropped))
+                    last_stats = time.time()
+            except Exception as e:
+                sys.stderr.write("netcmd-syslog: write error: %s\n" % e)
+                try:
+                    self.conn.close()
+                except Exception:
+                    pass
+                self.conn = None
+                self.src.clear()
+                for r in batch:   # keep the batch: retried at the next pass
+                    self.put(r)
+                time.sleep(5)
+
+
+def sl_octet_frames(buf):
+    """Split an octet-counted stream ('LEN SP DATA'...). Return (frames, rest)."""
+    frames = []
+    while True:
+        sp = buf.find(b" ")
+        if sp <= 0 or not buf[:sp].isdigit():
+            if sp > 10 or (sp < 0 and len(buf) > 10):
+                nl = buf.find(b"\n")   # not octet-counted: newline framing
+                if nl < 0:
+                    return frames, buf
+                frames.append(buf[:nl])
+                buf = buf[nl + 1:]
+                continue
+            return frames, buf
+        n = int(buf[:sp])
+        if len(buf) < sp + 1 + n:
+            return frames, buf
+        frames.append(buf[sp + 1:sp + 1 + n])
+        buf = buf[sp + 1 + n:]
+
+
+def syslog_server():
+    """netcmd-syslog.service: receive the JSON records forwarded by rsyslog, store them, maintain the store."""
+    import asyncio
+    conn = sl_db()
+    sl_schema_init(conn)
+    w = SyslogWriter()
+    threading.Thread(target=w.run, daemon=True).start()
+
+    def maint_loop():
+        while True:
+            try:
+                c = sl_db()
+                try:
+                    log = sl_maintenance(c)
+                    log.append(sl_match_sources(c))
+                    sl_meta_set(c, "maintenance", "%s %s" % (now(), "; ".join(x for x in log if x)))
+                finally:
+                    c.close()
+            except Exception as e:
+                sys.stderr.write("netcmd-syslog: maintenance error: %s\n" % e)
+            time.sleep(SL_MAINT_SECONDS)
+    threading.Thread(target=maint_loop, daemon=True).start()
+    conn.close()
+
+    async def handle(reader, writer):
+        buf = b""
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            buf += data
+            frames, buf = sl_octet_frames(buf)
+            t = datetime.now()
+            for f in frames:
+                rec = sl_parse_record(f.decode("utf-8", "replace"), t)
+                if rec:
+                    w.put(rec)
+        writer.close()
+
+    async def main():
+        srv = await asyncio.start_server(handle, SL_LISTEN, SL_PORT, limit=1 << 20)
+        print("netcmd-syslog listening on %s:%d" % (SL_LISTEN, SL_PORT), flush=True)
+        async with srv:
+            await srv.serve_forever()
+    asyncio.run(main())
+
+
+def sl_status():
+    """Figures for the Syslog page."""
+    from datetime import date
+    out = {"error": ""}
+    try:
+        conn = sl_db()
+    except Exception as e:
+        out["error"] = "Syslog store not reachable: %s" % e
+        return out
+    try:
+        meta = sl_meta(conn)
+        out["heartbeat"] = meta.get("heartbeat", "")
+        out["maintenance"] = meta.get("maintenance", "")
+        parts = sl_partitions(conn)
+        out["size"] = sum(p[4] for p in parts)
+        days = sorted({p[1] for p in parts if p[1]})
+        out["first_day"], out["last_day"] = (days[0], days[-1]) if days else (None, None)
+        with conn.cursor() as cur:
+            cur.execute("SELECT sev, SUM(n) AS n, SUM(bytes) AS b FROM syslog_stats WHERE d = %s GROUP BY sev", (date.today(),))
+            out["today"] = {r["sev"]: (int(r["n"]), int(r["b"])) for r in cur.fetchall()}
+            cur.execute("SELECT COUNT(*) AS n, SUM(device_id IS NULL) AS u FROM syslog_sources")
+            r = cur.fetchone()
+            out["sources"], out["unknown"] = int(r["n"] or 0), int(r["u"] or 0)
+            cur.execute("SELECT s.ip, s.hostname, s.lnms_name, s.device_id, s.last_seen, COALESCE(SUM(t.n), 0) AS n "
+                        "FROM syslog_sources s LEFT JOIN syslog_stats t ON t.source_id = s.id AND t.d = %s "
+                        "GROUP BY s.id ORDER BY n DESC, s.last_seen DESC LIMIT 50", (date.today(),))
+            out["top"] = cur.fetchall()
+        try:
+            stv = os.statvfs("/")
+            out["disk_total"] = stv.f_blocks * stv.f_frsize
+        except OSError:
+            out["disk_total"] = 0
+    except Exception as e:
+        out["error"] = "Syslog store: %s" % e
+    finally:
+        conn.close()
+    return out
+
+
+def human_bytes(n):
+    n = float(n or 0)
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or u == "TB":
+            return ("%.0f %s" if u == "B" else "%.1f %s") % (n, u)
+        n /= 1024
+
+
 # ---- LibreNMS alert transport, created by NetCmd ----------------------------
 LNMS_TRANSPORT_NAME = "NetCmd mail"
 LNMS_OPERATION_NAME = "NetCmd mail"
@@ -3477,7 +3980,7 @@ header .user{color:#9fb0c8;font-size:13px}
 table.sx th.so{cursor:pointer;user-select:none;white-space:nowrap}table.sx th.so:hover{background:#e3e8ef}
 table.sx th .ar{color:var(--acc);font-size:11px;margin-left:4px}
 </style></head><body>
-<header><span class="brand"><img src="{{ url_for('logo', v=logo_ver) }}" alt=""><b>NetCmd</b></span><a href="{{ url_for('index') }}">New run</a><a href="{{ url_for('scripts_page') }}">Scripts</a><a href="{{ url_for('history') }}">History</a><a href="{{ url_for('devices_page') }}">Devices</a><a href="{{ url_for('mactrace') }}">MAC Trace</a><a href="{{ url_for('ipm_search') }}">IP-MAC</a>{% if user and user.role == 'admin' %}<a class="right" href="{{ url_for('mail_page') }}">Mail</a><a href="{{ url_for('settings_page') }}">Settings</a>{% else %}<a class="right" href="{{ url_for('settings_page') }}">Settings</a>{% endif %}{% if user and user.name != '-' %}<span class="user">{{ user.name }}{% if user.role != 'admin' %} (read only){% endif %}</span><a href="{{ url_for('logout') }}">Logout</a>{% endif %}</header>
+<header><span class="brand"><img src="{{ url_for('logo', v=logo_ver) }}" alt=""><b>NetCmd</b></span><a href="{{ url_for('index') }}">New run</a><a href="{{ url_for('scripts_page') }}">Scripts</a><a href="{{ url_for('history') }}">History</a><a href="{{ url_for('devices_page') }}">Devices</a><a href="{{ url_for('mactrace') }}">MAC Trace</a><a href="{{ url_for('ipm_search') }}">IP-MAC</a><a href="{{ url_for('syslog_page') }}">Syslog</a>{% if user and user.role == 'admin' %}<a class="right" href="{{ url_for('mail_page') }}">Mail</a><a href="{{ url_for('settings_page') }}">Settings</a>{% else %}<a class="right" href="{{ url_for('settings_page') }}">Settings</a>{% endif %}{% if user and user.name != '-' %}<span class="user">{{ user.name }}{% if user.role != 'admin' %} (read only){% endif %}</span><a href="{{ url_for('logout') }}">Logout</a>{% endif %}</header>
 <main>{{ body|safe }}</main>
 <script>
 /* Sortable tables (click a column title: ascending, again: descending) and CSV export of the rows shown */
@@ -3945,6 +4448,53 @@ rule={{ $name }}
 ---
 {{ $msg }}"""
 
+SYSLOG_PAGE = """
+<h2>Syslog</h2>
+<div class="bar" style="margin-bottom:10px"><a class="btn" href="{{ url_for('syslog_page') }}">Status</a>{% if user and user.role == 'admin' %}<a class="btn sec" href="{{ url_for('syslog_settings') }}">Settings</a>{% endif %}</div>
+{% if s.error %}<div class="card err">{{ s.error }}</div>{% else %}
+<div class="card" style="max-width:900px">
+ <table>
+  <tr><td>Reception</td><td>{% if s.heartbeat %}last write {{ s.heartbeat.split(' ')[0] }} {{ s.heartbeat.split(' ')[1] }}{% else %}<b style="color:var(--err)">netcmd-syslog never wrote: check the service</b>{% endif %}</td></tr>
+  <tr><td>Store size</td><td>{{ hb(s.size) }} (limit {{ st.sl_max_disk_pct }}% of the disk = {{ hb(s.disk_total * (st.sl_max_disk_pct|int) // 100) }})</td></tr>
+  <tr><td>Days kept</td><td>{{ s.first_day }} to {{ s.last_day }} (partitions)</td></tr>
+  <tr><td>Sources</td><td>{{ s.sources }} ({{ s.unknown }} not in LibreNMS)</td></tr>
+  <tr><td>Last maintenance</td><td>{{ s.maintenance or '-' }}</td></tr>
+ </table>
+</div>
+<div class="card" style="max-width:900px">
+ <h3>Today</h3>
+ <table><tr><th>Severity</th><th>Messages</th><th>Volume</th><th>Kept</th></tr>
+ {% for i in range(8) %}<tr><td>{{ i }} {{ sev[i] }}</td><td>{{ s.today.get(i, (0, 0))[0] }}</td><td>{{ hb(s.today.get(i, (0, 0))[1]) }}</td><td>{{ keep[i] }} day(s)</td></tr>{% endfor %}
+ </table>
+</div>
+<div class="card">
+ <h3>Sources (top 50 today)</h3>
+ <table class="sx" data-x="syslog-sources"><tr><th>IP</th><th>Hostname (syslog)</th><th>LibreNMS device</th><th>Messages today</th><th>Last seen</th></tr>
+ {% for r in s.top %}<tr><td>{{ r.ip }}</td><td>{{ r.hostname }}</td><td>{% if r.device_id %}{{ r.lnms_name }}{% else %}<span class="mut">unknown</span>{% endif %}</td><td>{{ r.n }}</td><td>{{ r.last_seen }}</td></tr>
+ {% else %}<tr><td colspan="5" class="mut">No message received yet. Point the devices to UDP or TCP 514 of this server.</td></tr>{% endfor %}
+ </table>
+</div>
+{% endif %}
+"""
+
+SYSLOG_SETTINGS = """
+<h2>Syslog - Settings</h2>
+<div class="bar" style="margin-bottom:10px"><a class="btn sec" href="{{ url_for('syslog_page') }}">Status</a><a class="btn" href="{{ url_for('syslog_settings') }}">Settings</a></div>
+{% if msg %}<div class="card {{ 'err' if err else 'ok' }}">{{ msg }}</div>{% endif %}
+<form method="post" class="card" style="max-width:700px">
+ <h3>Retention per severity (days)</h3>
+ <p class="mut">Messages older than this number of days are deleted (whole days: 1 = today and yesterday). Applied at the next maintenance (every 15 minutes).</p>
+ <table><tr><th>Severity</th><th>Days</th><th>Default</th></tr>
+ {% for i in range(8) %}<tr><td>{{ i }} {{ sev[i] }}</td><td><input type="text" name="sl_keep_{{ i }}" value="{{ keep[i] }}" style="width:90px"></td><td class="mut">{{ defaults[i] }}</td></tr>{% endfor %}
+ </table>
+ <label>Maximum size of the syslog store (% of the disk)</label>
+ <input type="text" name="sl_max_disk_pct" value="{{ st.sl_max_disk_pct }}" style="width:90px">
+ <p class="mut">Above it, the oldest days are deleted first, least severe first (today is never deleted).</p>
+ <p class="mut">LibreNMS keeps its own copy of the messages of its devices for {{ lnms_purge }} day(s) (setting syslog_purge).</p>
+ <div class="bar"><button type="submit">Save</button></div>
+</form>
+"""
+
 SETTINGS = """
 {% if msg %}<div class="card {{ 'err' if err else '' }}">{{ msg }}</div>{% endif %}
 <form method="post" action="{{ url_for('settings_page') }}" enctype="multipart/form-data" class="card" style="max-width:760px">
@@ -4177,6 +4727,44 @@ def logo():
         with open(logo_path(ext), "rb") as fh:
             return Response(fh.read(), mimetype=LOGO_TYPES[ext], headers=headers)
     return Response(DEFAULT_LOGO_SVG, mimetype="image/svg+xml", headers=headers)
+
+
+@app.route("/syslog")
+def syslog_page():
+    st = get_settings()
+    return page("Syslog", SYSLOG_PAGE, s=sl_status(), st=st, sev=SEVERITIES, keep=sl_keep_days(st), hb=human_bytes,
+                user=g.get("user"))
+
+
+@app.route("/syslog/settings", methods=["GET", "POST"])
+def syslog_settings():
+    msg, err = "", False
+    if request.method == "POST":
+        vals = {}
+        for i in range(8):
+            try:
+                vals["sl_keep_%d" % i] = str(max(1, min(3650, int(request.form.get("sl_keep_%d" % i, "")))))
+            except ValueError:
+                msg, err = "Invalid value for severity %d: kept unchanged." % i, True
+        try:
+            vals["sl_max_disk_pct"] = str(max(1, min(90, int(request.form.get("sl_max_disk_pct", "")))))
+        except ValueError:
+            msg, err = "Invalid disk percentage: kept unchanged.", True
+        save_settings(vals)
+        msg = msg or "Saved. Applied at the next maintenance (every 15 minutes)."
+    st = get_settings()
+    lnms_purge = "?"
+    try:
+        lc = lnms_db()
+        with lc.cursor() as cur:
+            cur.execute("SELECT config_value FROM config WHERE config_name = 'syslog_purge'")
+            r = cur.fetchone()
+            lnms_purge = json.loads(r["config_value"]) if r else 30
+        lc.close()
+    except Exception:
+        pass
+    return page("Syslog", SYSLOG_SETTINGS, st=st, msg=msg, err=err, sev=SEVERITIES, keep=sl_keep_days(st),
+                defaults=[DEFAULT_SETTINGS["sl_keep_%d" % i] for i in range(8)], lnms_purge=lnms_purge, user=g.get("user"))
 
 
 @app.route("/mail", methods=["GET", "POST"])
@@ -4837,7 +5425,7 @@ IPM_TRACE = IPM_NAV + """
 # Access control (LibreNMS accounts) and IP-MAC routes
 # ---------------------------------------------------------------------------
 PUBLIC_ENDPOINTS = {"login", "logo", "static", "api_notify"}
-ADMIN_ENDPOINTS = {"mail_page", "index", "start_run", "script_edit", "script_delete", "settings_page", "ipm_collectors", "ipm_collectors_bulk",
+ADMIN_ENDPOINTS = {"syslog_settings", "mail_page", "index", "start_run", "script_edit", "script_delete", "settings_page", "ipm_collectors", "ipm_collectors_bulk",
                    "ipm_last_result",
                    "ipm_collector_edit", "ipm_refresh", "ipm_credentials", "ipm_credential_delete", "ipm_runs"}
 
@@ -5393,6 +5981,10 @@ if __name__ == "__main__":
     if "--collect" in sys.argv:  # netcmd-collect.service (timer, every minute)
         db_init()
         print(collect_pass(force="--force" in sys.argv))
+        sys.exit(0)
+    if "--syslog-server" in sys.argv:  # netcmd-syslog.service
+        db_init()
+        syslog_server()
         sys.exit(0)
     db_init()
     mark_interrupted_runs()

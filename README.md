@@ -174,6 +174,14 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
   on recent LibreNMS versions) that sends the alerts through NetCmd (`POST /api/notify`).
 - Procedure: [docs/M365-CONNECTOR.md](docs/M365-CONNECTOR.md).
 
+### Syslog collector (v19.6)
+
+- rsyslog receives UDP/TCP 514 and feeds both LibreNMS (its devices, 10 days) and NetCmd (every
+  source, unknown ones created automatically), MariaDB store partitioned per day and severity.
+- **Syslog** page: reception state, size, sources, messages of the day; **Settings** (admins):
+  retention per severity (40 / 20 / 5 / 1 days by default) and maximum share of the disk (25 %).
+- Details: [docs/SYSLOG.md](docs/SYSLOG.md). Consultation, filters and exports: next lot.
+
 ### Access
 
 - Sign-in with the LibreNMS accounts (MySQL authentication of LibreNMS): role `admin` = full
