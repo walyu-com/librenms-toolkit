@@ -243,6 +243,36 @@ def db_init():
                 k TEXT PRIMARY KEY,
                 v TEXT
             );
+            CREATE TABLE IF NOT EXISTS export_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created TEXT NOT NULL,
+                username TEXT NOT NULL,
+                mail_to TEXT NOT NULL DEFAULT '',
+                base_url TEXT NOT NULL DEFAULT '',
+                params TEXT NOT NULL,
+                fmt TEXT NOT NULL,
+                grp INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'queued',
+                rows INTEGER NOT NULL DEFAULT 0,
+                file TEXT NOT NULL DEFAULT '',
+                size INTEGER NOT NULL DEFAULT 0,
+                error TEXT NOT NULL DEFAULT '',
+                finished TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS syslog_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                params TEXT NOT NULL,
+                min_count INTEGER NOT NULL DEFAULT 1,
+                window_min INTEGER NOT NULL DEFAULT 5,
+                cooldown_min INTEGER NOT NULL DEFAULT 60,
+                recipients TEXT NOT NULL DEFAULT '',
+                last_check TEXT NOT NULL DEFAULT '',
+                last_fired TEXT NOT NULL DEFAULT '',
+                last_count INTEGER NOT NULL DEFAULT 0,
+                fired INTEGER NOT NULL DEFAULT 0
+            );
             CREATE TABLE IF NOT EXISTS mail_log (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts TEXT NOT NULL,
@@ -438,6 +468,8 @@ DEFAULT_SETTINGS = {
     "sl_keep_6": "5",
     "sl_keep_7": "1",
     "sl_max_disk_pct": "25",      # syslog store limited to this share of the disk
+    "sl_export_threshold": "10000",  # exports above this number of lines run in the background
+    "sl_export_keep_days": "7",
     "mail_provider": "m365",      # m365 | smtp | gmail
     "smtp_host": "",
     "smtp_port": "587",
@@ -2619,6 +2651,8 @@ def syslog_server():
                 sys.stderr.write("netcmd-syslog: maintenance error: %s\n" % e)
             time.sleep(SL_MAINT_SECONDS)
     threading.Thread(target=maint_loop, daemon=True).start()
+    threading.Thread(target=sl_jobs_loop, daemon=True).start()
+    threading.Thread(target=sl_rules_loop, daemon=True).start()
     conn.close()
 
     async def handle(reader, writer):
@@ -2689,6 +2723,379 @@ def human_bytes(n):
         if n < 1024 or u == "TB":
             return ("%.0f %s" if u == "B" else "%.1f %s") % (n, u)
         n /= 1024
+
+
+# ---- Syslog consultation, exports, alert rules (v19.6 lot 3) ----------------
+SL_FIELDS = (("any", "Any text"), ("msg", "Message"), ("program", "Program"), ("tag", "Tag"), ("host", "Hostname (syslog)"),
+             ("ip", "Source IP"), ("device", "LibreNMS device"))
+SL_FIELD_SQL = {"any": "CONCAT_WS(' ', m.host, m.program, m.tag, m.msg)", "msg": "m.msg", "program": "m.program",
+                "tag": "m.tag", "host": "m.host", "ip": "s.ip", "device": "s.lnms_name"}
+SL_OPS = (("contains", "contains"), ("ncontains", "does not contain"), ("equals", "equals"), ("starts", "starts with"),
+          ("like", "LIKE (% and _)"), ("regex", "regex"), ("nregex", "not regex"))
+SL_PAGE = 200
+SL_XLSX_MAX = 10000
+SL_GZIP_ABOVE = 50 * 1024 * 1024
+EXPORT_DIR = os.path.join(os.path.dirname(DB_PATH), "exports")
+SL_FORMATS = ("txt", "csv", "xlsx", "jsonl")
+
+
+def _like_escape(v):
+    return v.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def sl_params(args, default_hours=24):
+    """Request args (MultiDict) -> normalized filter dict."""
+    nowt = datetime.now().replace(second=0, microsecond=0)
+
+    def dt(v, d):
+        try:
+            return datetime.strptime((v or "").strip()[:16], "%Y-%m-%dT%H:%M")
+        except ValueError:
+            return d
+    p = {"from": dt(args.get("from"), nowt - timedelta(hours=default_hours)), "to": dt(args.get("to"), None)}
+    try:
+        p["sevmax"] = max(0, min(7, int(args.get("sevmax", 7))))
+    except ValueError:
+        p["sevmax"] = 7
+    p["src"] = sorted({int(x) for x in args.getlist("src") if str(x).isdigit()})
+    try:
+        p["fac"] = int(args.get("fac")) if str(args.get("fac", "")).strip() != "" else None
+    except ValueError:
+        p["fac"] = None
+    conds = []
+    for f, o, v in zip(args.getlist("cf"), args.getlist("co"), args.getlist("cv")):
+        if f in SL_FIELD_SQL and o in dict(SL_OPS) and v != "":
+            conds.append([f, o, v])
+    p["conds"] = conds
+    p["mode"] = "any" if args.get("mode") == "any" else "all"
+    return p
+
+
+def sl_params_query(p, with_time=True):
+    """Filter dict -> list of (key, value) for a query string."""
+    q = []
+    if with_time:
+        q.append(("from", p["from"].strftime("%Y-%m-%dT%H:%M")))
+        if p.get("to"):
+            q.append(("to", p["to"].strftime("%Y-%m-%dT%H:%M")))
+    q.append(("sevmax", str(p["sevmax"])))
+    q += [("src", str(x)) for x in p["src"]]
+    if p.get("fac") is not None:
+        q.append(("fac", str(p["fac"])))
+    for f, o, v in p["conds"]:
+        q += [("cf", f), ("co", o), ("cv", v)]
+    q.append(("mode", p["mode"]))
+    return q
+
+
+def sl_params_json(p):
+    d = dict(p)
+    d["from"] = d["from"].isoformat() if d.get("from") else None
+    d["to"] = d["to"].isoformat() if d.get("to") else None
+    return json.dumps(d)
+
+
+def sl_params_load(text):
+    d = json.loads(text)
+    for k in ("from", "to"):
+        d[k] = datetime.fromisoformat(d[k]) if d.get(k) else None
+    d.setdefault("conds", []); d.setdefault("src", []); d.setdefault("sevmax", 7); d.setdefault("mode", "all")
+    d.setdefault("fac", None)
+    return d
+
+
+def sl_where(p, since=None):
+    """Filter dict -> (WHERE sql, args). 'since' replaces the period (alert rules)."""
+    w, a = [], []
+    t0 = since or p.get("from") or (datetime.now() - timedelta(hours=24))
+    t1 = None if since else p.get("to")
+    w.append("m.d >= %s"); a.append(t0.date())
+    w.append("m.received >= %s"); a.append(t0)
+    if t1:
+        w.append("m.d <= %s"); a.append(t1.date())
+        w.append("m.received < %s"); a.append(t1)
+    if p["sevmax"] < 7:
+        w.append("m.sev <= %s"); a.append(p["sevmax"])
+    if p["src"]:
+        w.append("m.source_id IN (%s)" % ",".join(["%s"] * len(p["src"]))); a += p["src"]
+    if p.get("fac") is not None:
+        w.append("m.fac = %s"); a.append(p["fac"])
+    cw = []
+    for f, o, v in p["conds"]:
+        col = SL_FIELD_SQL[f]
+        if o == "contains":
+            cw.append("%s LIKE %%s" % col); a.append("%" + _like_escape(v) + "%")
+        elif o == "ncontains":
+            cw.append("%s NOT LIKE %%s" % col); a.append("%" + _like_escape(v) + "%")
+        elif o == "equals":
+            cw.append("%s = %%s" % col); a.append(v)
+        elif o == "starts":
+            cw.append("%s LIKE %%s" % col); a.append(_like_escape(v) + "%")
+        elif o == "like":
+            cw.append("%s LIKE %%s" % col); a.append(v)
+        elif o == "regex":
+            cw.append("%s REGEXP %%s" % col); a.append(v)
+        elif o == "nregex":
+            cw.append("%s NOT REGEXP %%s" % col); a.append(v)
+    if cw:
+        w.append("(" + (" OR " if p["mode"] == "any" else " AND ").join(cw) + ")")
+    return " AND ".join(w), a
+
+
+def sl_describe(p):
+    out = ["period %s to %s" % (p["from"].strftime("%Y-%m-%d %H:%M") if p.get("from") else "-",
+                                p["to"].strftime("%Y-%m-%d %H:%M") if p.get("to") else "now")]
+    if p["sevmax"] < 7:
+        out.append("severity <= %d %s" % (p["sevmax"], SEVERITIES[p["sevmax"]]))
+    if p["src"]:
+        out.append("%d source(s)" % len(p["src"]))
+    if p.get("fac") is not None:
+        out.append("facility %s" % (FACILITIES[p["fac"]] if 0 <= p["fac"] < len(FACILITIES) else p["fac"]))
+    if p["conds"]:
+        out.append((" OR " if p["mode"] == "any" else " AND ").join(
+            "%s %s '%s'" % (dict(SL_FIELDS)[f], dict(SL_OPS)[o], v) for f, o, v in p["conds"]))
+    return ", ".join(out)
+
+
+SL_SELECT = ("SELECT m.id, m.received, m.reported, m.sev, m.fac, m.host, m.program, m.tag, m.msg, s.ip, "
+             "s.lnms_name AS device FROM syslog_msgs m JOIN syslog_sources s ON s.id = m.source_id WHERE ")
+SL_SELECT_GROUP = ("SELECT COUNT(*) AS n, MIN(m.received) AS first, MAX(m.received) AS last, m.sev, m.program, "
+                   "MIN(m.msg) AS msg, s.ip, s.lnms_name AS device, MIN(m.host) AS host FROM syslog_msgs m "
+                   "JOIN syslog_sources s ON s.id = m.source_id WHERE ")
+SL_GROUP_BY = " GROUP BY m.source_id, m.sev, m.program, MD5(m.msg) ORDER BY last DESC"
+
+
+def sl_count(conn, p, group=False, cap=None):
+    where, a = sl_where(p)
+    if group:
+        q = "SELECT COUNT(*) AS n FROM (SELECT 1 FROM syslog_msgs m JOIN syslog_sources s ON s.id = m.source_id WHERE %s " \
+            "GROUP BY m.source_id, m.sev, m.program, MD5(m.msg)%s) x" % (where, " LIMIT %d" % cap if cap else "")
+    else:
+        q = "SELECT COUNT(*) AS n FROM (SELECT 1 FROM syslog_msgs m JOIN syslog_sources s ON s.id = m.source_id WHERE %s%s) x" % (
+            where, " LIMIT %d" % cap if cap else "")
+    with conn.cursor() as cur:
+        cur.execute(q, a)
+        return int(cur.fetchone()["n"])
+
+
+def sl_sources_list(conn):
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, ip, hostname, lnms_name, device_id, last_seen FROM syslog_sources ORDER BY lnms_name = '', lnms_name, ip")
+        return cur.fetchall()
+
+
+def sl_source_label(r):
+    return "%s (%s)" % (r["lnms_name"] or r["hostname"] or "unknown", r["ip"])
+
+
+# ---- export writers --------------------------------------------------------
+SL_COLS = ("received", "reported", "severity", "facility", "source_ip", "device", "host", "program", "tag", "message")
+SL_GCOLS = ("count", "first", "last", "severity", "source_ip", "device", "host", "program", "message")
+
+
+def _sl_row(r, group):
+    if group:
+        return [int(r["n"]), str(r["first"])[:19], str(r["last"])[:19], SEVERITIES[r["sev"]], r["ip"], r["device"] or "",
+                r["host"] or "", r["program"], r["msg"]]
+    return [str(r["received"])[:23], str(r["reported"] or ""), SEVERITIES[r["sev"]],
+            FACILITIES[r["fac"]] if r["fac"] < len(FACILITIES) else str(r["fac"]), r["ip"], r["device"] or "",
+            r["host"], r["program"], r["tag"], r["msg"]]
+
+
+def sl_export_rows(conn, p, group, batch=5000):
+    """Yield the rows of an export (server-side cursor, constant memory)."""
+    import pymysql
+    where, a = sl_where(p)
+    q = (SL_SELECT_GROUP + where + SL_GROUP_BY) if group else (SL_SELECT + where + " ORDER BY m.received, m.id")
+    with conn.cursor(pymysql.cursors.SSDictCursor) as cur:
+        cur.execute(q, a)
+        while True:
+            rows = cur.fetchmany(batch)
+            if not rows:
+                break
+            for r in rows:
+                yield _sl_row(r, group)
+
+
+def sl_write_export(fh_path, fmt, rows_iter, p, group):
+    """Write an export file. Return the number of rows."""
+    cols = SL_GCOLS if group else SL_COLS
+    n = 0
+    head = "NetCmd syslog export - %s - %s%s" % (now(), sl_describe(p), " - repetitions grouped" if group else "")
+    if fmt == "xlsx":
+        from openpyxl import Workbook
+        wb = Workbook(write_only=True)
+        ws = wb.create_sheet("syslog")
+        ws.append([head])
+        ws.append(list(cols))
+        for r in rows_iter:
+            ws.append([("'" + v) if isinstance(v, str) and v[:1] in "=+-@" else v for v in r])
+            n += 1
+        ws.append([])
+        ws.append([EXPORT_MARK])
+        wb.save(fh_path)
+        return n
+    with open(fh_path, "w", encoding="utf-8", newline="") as fh:
+        if fmt == "csv":
+            fh.write("\ufeff")
+            w = csv.writer(fh)
+            w.writerow(cols)
+            for r in rows_iter:
+                w.writerow(r)
+                n += 1
+            fh.write("\n# " + head + "\n# " + EXPORT_MARK + "\n")
+        elif fmt == "jsonl":
+            for r in rows_iter:
+                fh.write(json.dumps(dict(zip(cols, r)), ensure_ascii=False) + "\n")
+                n += 1
+        else:
+            fh.write("# " + head + "\n")
+            for r in rows_iter:
+                if group:
+                    rep_txt = " x%d (%s .. %s)" % (r[0], r[1], r[2]) if r[0] > 1 else " %s" % r[2]
+                    fh.write("%s [%s] %s %s %s: %s\n" % (rep_txt.strip(), r[3], r[4], r[5] or r[6], r[7], r[8]))
+                else:
+                    fh.write("%s [%s/%s] %s %s %s: %s\n" % (r[0], r[2], r[3], r[4], r[5] or r[6], r[7], r[9]))
+                n += 1
+            fh.write("# " + EXPORT_MARK + "\n")
+    return n
+
+
+def sl_export_threshold(st=None):
+    st = st or get_settings()
+    try:
+        return max(1000, min(1000000, int(st.get("sl_export_threshold") or 10000)))
+    except ValueError:
+        return 10000
+
+
+def sl_export_recommended():
+    """Advised direct-export threshold from the memory of the server."""
+    try:
+        mem = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / (1024 ** 3)
+    except (ValueError, OSError):
+        mem = 4
+    cpu = os.cpu_count() or 1
+    rec = 10000 if mem < 8 else (25000 if mem < 16 else 50000)
+    return rec, "%.0f GB RAM, %d CPU" % (mem, cpu)
+
+
+def sl_job_run(job):
+    """Run one background export job (netcmd-syslog service). Return (status, rows, file, size, error)."""
+    import gzip
+    import shutil
+    p = sl_params_load(job["params"])
+    os.makedirs(EXPORT_DIR, exist_ok=True)
+    path = os.path.join(EXPORT_DIR, "syslog-%d-%s.%s" % (job["id"], datetime.now().strftime("%Y%m%d-%H%M%S"), job["fmt"]))
+    conn = sl_db()
+    try:
+        n = sl_write_export(path, job["fmt"], sl_export_rows(conn, p, bool(job["grp"])), p, bool(job["grp"]))
+    finally:
+        conn.close()
+    if os.path.getsize(path) > SL_GZIP_ABOVE:
+        with open(path, "rb") as fi, gzip.open(path + ".gz", "wb", compresslevel=6) as fo:
+            shutil.copyfileobj(fi, fo)
+        os.remove(path)
+        path += ".gz"
+    return n, path, os.path.getsize(path)
+
+
+def sl_jobs_loop():
+    """netcmd-syslog: background exports, export cleanup."""
+    try:
+        os.nice(10)
+    except OSError:
+        pass
+    while True:
+        try:
+            with db() as conn:
+                job = conn.execute("SELECT * FROM export_jobs WHERE status = 'queued' ORDER BY id LIMIT 1").fetchone()
+                job = dict(job) if job else None
+            if job:
+                with db_lock, db() as conn:
+                    conn.execute("UPDATE export_jobs SET status = 'running' WHERE id = ?", (job["id"],))
+                try:
+                    n, path, size = sl_job_run(job)
+                    with db_lock, db() as conn:
+                        conn.execute("UPDATE export_jobs SET status = 'done', rows = ?, file = ?, size = ?, finished = ? WHERE id = ?",
+                                     (n, path, size, now(), job["id"]))
+                    to, _bad = parse_recipients(job["mail_to"])
+                    if to:
+                        link = job["base_url"].rstrip("/") + "/syslog/exports/%d/download" % job["id"]
+                        mail_send(to, "NetCmd syslog export #%d ready" % job["id"],
+                                  "Your syslog export #%d is ready: %d line(s), %s, format %s.\n\nDownload (NetCmd admin sign-in): %s\n"
+                                  "Kept %s days.\n\nFilter: %s\n\n-- \n%s" % (
+                                      job["id"], n, human_bytes(size), job["fmt"], link,
+                                      get_settings().get("sl_export_keep_days", "7"),
+                                      sl_describe(sl_params_load(job["params"])), EXPORT_MARK), source="syslog export")
+                except Exception as e:
+                    with db_lock, db() as conn:
+                        conn.execute("UPDATE export_jobs SET status = 'error', error = ?, finished = ? WHERE id = ?",
+                                     (str(e)[:500], now(), job["id"]))
+                continue
+            # cleanup of old export files
+            try:
+                keep = max(1, int(get_settings().get("sl_export_keep_days") or 7))
+            except ValueError:
+                keep = 7
+            with db_lock, db() as conn:
+                for r in conn.execute("SELECT id, file FROM export_jobs WHERE created < ?", (ts_minus(keep * 1440),)).fetchall():
+                    if r["file"] and os.path.exists(r["file"]):
+                        os.remove(r["file"])
+                    conn.execute("DELETE FROM export_jobs WHERE id = ?", (r["id"],))
+        except Exception as e:
+            sys.stderr.write("netcmd-syslog: export job error: %s\n" % e)
+        time.sleep(10)
+
+
+def sl_rules_check():
+    """Evaluate the enabled syslog alert rules (every minute, netcmd-syslog)."""
+    with db() as conn:
+        rules = [dict(r) for r in conn.execute("SELECT * FROM syslog_rules WHERE enabled = 1").fetchall()]
+    if not rules:
+        return
+    c = sl_db()
+    try:
+        for r in rules:
+            p = sl_params_load(r["params"])
+            since = datetime.now() - timedelta(minutes=max(1, r["window_min"]))
+            where, a = sl_where(p, since=since)
+            with c.cursor() as cur:
+                cur.execute("SELECT COUNT(*) AS n FROM syslog_msgs m JOIN syslog_sources s ON s.id = m.source_id WHERE " + where, a)
+                n = int(cur.fetchone()["n"])
+                fire = n >= max(1, r["min_count"])
+                if fire and r["last_fired"]:
+                    fire = r["last_fired"] < ts_minus(max(0, r["cooldown_min"]))
+                if fire:
+                    cur.execute(SL_SELECT + where + " ORDER BY m.received DESC LIMIT 20", a)
+                    sample = cur.fetchall()
+            with db_lock, db() as conn:
+                conn.execute("UPDATE syslog_rules SET last_check = ?, last_count = ? WHERE id = ?", (now(), n, r["id"]))
+            if not fire:
+                continue
+            to, _bad = parse_recipients(r["recipients"] or get_settings().get("notify_to", ""))
+            lines = ["Syslog alert rule: %s" % r["name"], "%d message(s) in the last %d minute(s) (threshold %d)." % (
+                n, r["window_min"], r["min_count"]), "Filter: %s" % sl_describe(dict(p, **{"from": since, "to": None})), "",
+                "Latest messages:"]
+            for m in sample:
+                lines.append("%s [%s] %s %s %s: %s" % (str(m["received"])[:19], SEVERITIES[m["sev"]], m["ip"],
+                                                      m["device"] or m["host"], m["program"], m["msg"][:500]))
+            lines += ["", "-- ", EXPORT_MARK]
+            subject = "%s Syslog: %s (%d)" % (get_settings().get("notify_prefix", "").strip(), r["name"], n)
+            ok, _e = mail_send(to, subject.strip(), "\n".join(lines), source="syslog rule")
+            with db_lock, db() as conn:
+                conn.execute("UPDATE syslog_rules SET last_fired = ?, fired = fired + 1 WHERE id = ?", (now(), r["id"]))
+    finally:
+        c.close()
+
+
+def sl_rules_loop():
+    while True:
+        try:
+            sl_rules_check()
+        except Exception as e:
+            sys.stderr.write("netcmd-syslog: alert rules error: %s\n" % e)
+        time.sleep(60)
 
 
 # ---- LibreNMS alert transport, created by NetCmd ----------------------------
@@ -4448,9 +4855,165 @@ rule={{ $name }}
 ---
 {{ $msg }}"""
 
+SL_NAV_HTML = """<div class="bar" style="margin-bottom:10px">{links}</div>"""
+
+SL_FILTER_FORM = """
+<form method="get" action="{{ action }}" class="card" id="slf">
+ <div class="grid">
+  <div><label>From</label><input type="datetime-local" name="from" value="{{ p['from'].strftime('%Y-%m-%dT%H:%M') }}"></div>
+  <div><label>To (empty = now)</label><input type="datetime-local" name="to" value="{{ p['to'].strftime('%Y-%m-%dT%H:%M') if p['to'] else '' }}"></div>
+  <div><label>Severity up to</label><select name="sevmax">{% for i in range(8) %}<option value="{{ i }}" {{ 'selected' if p.sevmax == i }}>{{ i }} {{ sev[i] }}{{ ' (all)' if i == 7 }}</option>{% endfor %}</select></div>
+  <div><label>Facility</label><select name="fac"><option value="">all</option>{% for f in fac %}<option value="{{ loop.index0 }}" {{ 'selected' if p.fac == loop.index0 }}>{{ f }}</option>{% endfor %}</select></div>
+ </div>
+ <label>Sources (none selected = all; Ctrl+click for several)</label>
+ <select name="src" multiple size="6" style="width:100%">{% for r in sources %}<option value="{{ r.id }}" {{ 'selected' if r.id in p.src }}>{{ label(r) }}</option>{% endfor %}</select>
+ <label>Conditions</label>
+ <div id="conds">
+ {% for c in (p.conds or [['any', 'contains', '']]) + [['any', 'contains', '']] %}
+  <div class="bar cond"><select name="cf">{% for k, l in fields %}<option value="{{ k }}" {{ 'selected' if c[0] == k }}>{{ l }}</option>{% endfor %}</select>
+  <select name="co">{% for k, l in ops %}<option value="{{ k }}" {{ 'selected' if c[1] == k }}>{{ l }}</option>{% endfor %}</select>
+  <input type="text" name="cv" value="{{ c[2] }}" style="min-width:300px"></div>
+ {% endfor %}
+ </div>
+ <div class="bar"><select name="mode"><option value="all" {{ 'selected' if p.mode == 'all' }}>all conditions (AND)</option><option value="any" {{ 'selected' if p.mode == 'any' }}>any condition (OR)</option></select>
+ <button type="button" class="sec" onclick="var d=document.querySelector('#conds .cond:last-child').cloneNode(true);d.querySelector('input').value='';document.getElementById('conds').appendChild(d)">+ condition</button>
+ <button type="submit">Apply</button> <a class="btn sec" href="{{ action }}">Reset</a></div>
+</form>
+"""
+
+SYSLOG_MESSAGES = """
+<h2>Syslog - Messages</h2>
+{{ sl_nav|safe }}
+{% if err %}<div class="card err">{{ err }}</div>{% endif %}
+""" + SL_FILTER_FORM + """
+<div class="card">
+ <div class="bar"><b>{{ total_txt }}</b> message(s){% if pages > 1 %} - page {{ pg }} / {{ pages }}{% endif %}
+ {% if pg > 1 %}<a class="btn sec" href="?{{ qs }}&pg={{ pg - 1 }}">Previous</a>{% endif %}
+ {% if pg < pages %}<a class="btn sec" href="?{{ qs }}&pg={{ pg + 1 }}">Next</a>{% endif %}
+ {% if user and user.role == 'admin' %}<span style="margin-left:auto"></span>
+  <form method="post" action="{{ url_for('syslog_export') }}?{{ qs }}" class="bar" style="margin:0">
+   <select name="fmt">{% for f in formats %}<option>{{ f }}</option>{% endfor %}</select>
+   <label style="font-weight:400;margin:0"><input type="checkbox" name="grp" value="1" checked> group repetitions</label>
+   <button type="submit">Export</button></form>
+  <a class="btn sec" href="{{ url_for('syslog_rules') }}?{{ qs_rule }}">Alert rule from this filter</a>{% endif %}</div>
+ <table class="sx" data-x="syslog"><tr><th>Received</th><th>Severity</th><th>Source</th><th>Program</th><th>Message</th></tr>
+ {% for r in rows %}<tr><td data-v="{{ r.received }}">{{ r.received|string|truncate(19, True, '') }}</td><td class="sev{{ r.sev }}">{{ r.sev }} {{ sev[r.sev] }}</td>
+  <td title="{{ r.host }}">{{ r.device or r.host }}<br><span class="mut">{{ r.ip }}</span></td><td>{{ r.program }}</td><td style="white-space:pre-wrap;word-break:break-word">{{ r.msg }}</td></tr>
+ {% else %}<tr><td colspan="5" class="mut">No message for this filter.</td></tr>{% endfor %}
+ </table>
+</div>
+<style>.sev0,.sev1,.sev2,.sev3{color:var(--err);font-weight:600}.sev4{color:var(--warn);font-weight:600}.sev5{color:var(--acc)}.sev7{color:var(--mut)}</style>
+"""
+
+SYSLOG_EXPORTS = """
+<h2>Syslog - Exports</h2>
+{{ sl_nav|safe }}
+{% if msg %}<div class="card {{ 'err' if err else 'ok' }}">{{ msg }}</div>{% endif %}
+<div class="card">
+ <p class="mut">Background exports (above {{ threshold }} lines). Files kept {{ keep }} day(s).</p>
+ <table><tr><th>#</th><th>Created</th><th>By</th><th>Format</th><th>Status</th><th>Lines</th><th>Size</th><th>Filter</th><th></th></tr>
+ {% for j in jobs %}<tr><td>{{ j.id }}</td><td>{{ j.created }}</td><td>{{ j.username }}</td><td>{{ j.fmt }}{{ ' grouped' if j.grp }}</td>
+  <td>{{ j.status }}{% if j.error %}: {{ j.error }}{% endif %}</td><td>{{ j.rows }}</td><td>{{ hb(j.size) }}</td><td>{{ j.desc }}</td>
+  <td>{% if j.status == 'done' %}<a class="btn" href="{{ url_for('syslog_export_download', jid=j.id) }}">Download</a>{% endif %}
+   <form method="post" style="display:inline"><input type="hidden" name="delete" value="{{ j.id }}"><button class="sec" type="submit">Delete</button></form></td></tr>
+ {% else %}<tr><td colspan="9" class="mut">No background export.</td></tr>{% endfor %}
+ </table>
+</div>
+"""
+
+SYSLOG_RULES = """
+<h2>Syslog - Alert rules</h2>
+{{ sl_nav|safe }}
+{% if msg %}<div class="card {{ 'err' if err else 'ok' }}">{{ msg }}</div>{% endif %}
+<div class="card">
+ <table><tr><th>Name</th><th>On</th><th>Filter</th><th>Fires when</th><th>Recipients</th><th>Last check</th><th>Last alert</th><th></th></tr>
+ {% for r in rules %}<tr><td>{{ r.name }}</td><td>{{ 'yes' if r.enabled else 'no' }}</td><td>{{ r.desc }}</td>
+  <td>&ge; {{ r.min_count }} in {{ r.window_min }} min (pause {{ r.cooldown_min }} min)</td><td>{{ r.recipients or 'default' }}</td>
+  <td>{{ r.last_check }} ({{ r.last_count }})</td><td>{{ r.last_fired or '-' }} ({{ r.fired }})</td>
+  <td><a class="btn sec" href="{{ url_for('syslog_rules', edit=r.id) }}">Edit</a>
+   <form method="post" style="display:inline"><input type="hidden" name="delete" value="{{ r.id }}"><button class="sec" type="submit">Delete</button></form></td></tr>
+ {% else %}<tr><td colspan="8" class="mut">No rule. Build a filter on the Messages page, then "Alert rule from this filter".</td></tr>{% endfor %}
+ </table>
+</div>
+<form method="post" class="card" style="max-width:1000px">
+ <h3>{{ 'Edit rule' if rule.id else 'New rule' }}</h3>
+ <input type="hidden" name="id" value="{{ rule.id or '' }}">
+ <div class="grid">
+  <div><label>Name</label><input type="text" name="name" value="{{ rule.name or '' }}"></div>
+  <div><label>Enabled</label><select name="enabled"><option value="1">yes</option><option value="0" {{ 'selected' if rule.id and not rule.enabled }}>no</option></select></div>
+  <div><label>Fires at (messages)</label><input type="text" name="min_count" value="{{ rule.min_count or 1 }}"></div>
+  <div><label>Within (minutes)</label><input type="text" name="window_min" value="{{ rule.window_min or 5 }}"></div>
+  <div><label>Pause after an alert (minutes)</label><input type="text" name="cooldown_min" value="{{ rule.cooldown_min if rule.cooldown_min is not none else 60 }}"></div>
+  <div><label>Recipients (empty = default of the Mail page)</label><input type="text" name="recipients" value="{{ rule.recipients or '' }}"></div>
+ </div>
+ <p class="mut">Filter (the period is ignored: the rule looks at the last minutes):</p>
+""" + SL_FILTER_FORM.replace('<form method="get" action="{{ action }}" class="card" id="slf">', '<div>').replace(
+    '<button type="submit">Apply</button> <a class="btn sec" href="{{ action }}">Reset</a></div>\n</form>', '</div></div>') + """
+ <div class="bar"><button type="submit" name="save" value="1">Save rule</button></div>
+</form>
+"""
+
+SYSLOG_SETUP = """
+<h2>Syslog - Device setup</h2>
+{{ sl_nav|safe }}
+<div class="card" style="max-width:1000px">
+ <p>Send the logs to <b>{{ srv }}</b>, UDP or TCP port <b>514</b>. Replace <code>{{ srv }}</code> if the devices reach this server
+ through another address. The source is identified by the IP address the messages come from: send from the address
+ LibreNMS polls (source interface) so that the source is linked to its LibreNMS device.</p>
+ <p><b>Time:</b> configure NTP on every device (same time source as this server, which uses {{ tz }}): the reception time is
+ always recorded, the device time is kept as "reported" and is only reliable when the device clock is.</p>
+</div>
+{% for d in devices %}<div class="card" style="max-width:1000px">
+ <h3>{{ d.title }}</h3>
+ {% if d.cli %}<pre style="user-select:all">{{ d.cli|replace('SERVER', srv) }}</pre>{% endif %}
+ {% if d.steps %}<ol>{% for x in d.steps %}<li>{{ x|replace('SERVER', srv) }}</li>{% endfor %}</ol>{% endif %}
+ {% if d.note %}<p class="mut">{{ d.note }}</p>{% endif %}
+ <p class="mut">Source: <a href="{{ d.src }}" target="_blank" rel="noopener">{{ d.src }}</a></p>
+</div>{% endfor %}
+"""
+
+SL_SETUP_DEVICES = [
+    {"title": "Cisco IOS / IOS-XE (Catalyst 2960, 3560, 9200...)",
+     "cli": "configure terminal\n service timestamps log datetime msec localtime show-timezone\n"
+            " logging source-interface <management interface, for example Vlan1>\n logging trap informational\n"
+            " logging host SERVER\nend\nwrite memory",
+     "note": "logging trap sets the highest severity sent (informational = 0 to 6). Test: send log 6 netcmd test.",
+     "src": "https://www.cisco.com/c/en/us/td/docs/routers/sdwan/command/iosxe/qualified-cli-command-reference-guide/m-logging-commands.html"},
+    {"title": "Cisco Catalyst 1300 / CBS 250-350",
+     "cli": "configure\n logging host SERVER severity informational description NetCmd\nend\nwrite memory",
+     "note": "Optional: port (default 514), facility (default local7). show syslog-servers lists the servers.",
+     "src": "https://www.cisco.com/c/en/us/td/docs/switches/campus-lan-switches-access/Catalyst-1200-and-1300-Switches/cli/C1300-cli/syslog-commands.html"},
+    {"title": "MikroTik RouterOS 7",
+     "cli": "/system/logging/action/set remote remote=SERVER remote-log-format=syslog\n"
+            "/system/logging/add topics=info action=remote\n/system/logging/add topics=warning action=remote\n"
+            "/system/logging/add topics=error action=remote\n/system/logging/add topics=critical action=remote",
+     "note": "remote-log-format exists on recent RouterOS 7 versions; on older versions use bsd-syslog=yes instead. "
+             "The messages carry the router identity (/system/identity).",
+     "src": "https://manual.mikrotik.com/docs/diagnostics-monitoring-and-troubleshooting/log/"},
+    {"title": "pfSense",
+     "steps": ["Status > System Logs, tab Settings.", "General Logging Options: Log Message Format BSD (RFC 3164).",
+               "Remote Logging Options: tick Send log messages to remote syslog server.",
+               "Remote log servers: SERVER:514.", "Remote Syslog Contents: Everything (or the categories wanted).", "Save."],
+     "note": "The pfSense syslog daemon sends over UDP only. Source Address: the interface on the network of this server.",
+     "src": "https://docs.netgate.com/pfsense/en/latest/monitoring/logs/remote.html"},
+    {"title": "ESET PROTECT On-Prem",
+     "steps": ["Recent versions: More > Settings > Export > Add Syslog server: host SERVER, port 514, enable the toggle, "
+               "select the categories (Detection, Audit, Notification).",
+               "Older versions: More > Settings > Advanced Settings > Syslog server > Use Syslog server (host SERVER, port 514, "
+               "UDP or TCP), then Logging > Export logs to Syslog. Save."],
+     "note": "The events of the managed computers (detections, firewall, HIPS, audit) are sent by the ESET PROTECT server, "
+             "so the source is the ESET PROTECT server. ESET PROTECT Cloud sends from the Internet: it needs a public, "
+             "filtered access to this server and is not covered here.",
+     "src": "https://help.eset.com/protect_admin/latest/en-US/admin_server_settings_export_to_syslog.html"},
+    {"title": "Linux server (rsyslog)",
+     "cli": "# /etc/rsyslog.d/90-netcmd.conf\n*.info @@SERVER:514\n# then: systemctl restart rsyslog",
+     "note": "@@ = TCP, @ = UDP.",
+     "src": "https://www.rsyslog.com/doc/configuration/actions.html"},
+]
+
 SYSLOG_PAGE = """
 <h2>Syslog</h2>
-<div class="bar" style="margin-bottom:10px"><a class="btn" href="{{ url_for('syslog_page') }}">Status</a>{% if user and user.role == 'admin' %}<a class="btn sec" href="{{ url_for('syslog_settings') }}">Settings</a>{% endif %}</div>
+{{ sl_nav|safe }}
 {% if s.error %}<div class="card err">{{ s.error }}</div>{% else %}
 <div class="card" style="max-width:900px">
  <table>
@@ -4479,7 +5042,7 @@ SYSLOG_PAGE = """
 
 SYSLOG_SETTINGS = """
 <h2>Syslog - Settings</h2>
-<div class="bar" style="margin-bottom:10px"><a class="btn sec" href="{{ url_for('syslog_page') }}">Status</a><a class="btn" href="{{ url_for('syslog_settings') }}">Settings</a></div>
+{{ sl_nav|safe }}
 {% if msg %}<div class="card {{ 'err' if err else 'ok' }}">{{ msg }}</div>{% endif %}
 <form method="post" class="card" style="max-width:700px">
  <h3>Retention per severity (days)</h3>
@@ -4489,6 +5052,12 @@ SYSLOG_SETTINGS = """
  </table>
  <label>Maximum size of the syslog store (% of the disk)</label>
  <input type="text" name="sl_max_disk_pct" value="{{ st.sl_max_disk_pct }}" style="width:90px">
+ <h3>Exports</h3>
+ <label>Direct export up to (lines; above: background export, mail with a download link)</label>
+ <input type="text" name="sl_export_threshold" value="{{ st.sl_export_threshold }}" style="width:120px">
+ <span class="mut">advised for this server: {{ rec[0] }} ({{ rec[1] }})</span>
+ <label>Background export files kept (days)</label>
+ <input type="text" name="sl_export_keep_days" value="{{ st.sl_export_keep_days }}" style="width:90px">
  <p class="mut">Above it, the oldest days are deleted first, least severe first (today is never deleted).</p>
  <p class="mut">LibreNMS keeps its own copy of the messages of its devices for {{ lnms_purge }} day(s) (setting syslog_purge).</p>
  <div class="bar"><button type="submit">Save</button></div>
@@ -4729,11 +5298,204 @@ def logo():
     return Response(DEFAULT_LOGO_SVG, mimetype="image/svg+xml", headers=headers)
 
 
+def sl_nav(active):
+    items = [("syslog_page", "Status"), ("syslog_messages", "Messages")]
+    if (g.get("user") or {}).get("role") == "admin":
+        items += [("syslog_exports", "Exports"), ("syslog_rules", "Alert rules"), ("syslog_setup", "Device setup"),
+                  ("syslog_settings", "Settings")]
+    return SL_NAV_HTML.format(links="".join('<a class="btn%s" href="%s">%s</a>' % ("" if ep == active else " sec", url_for(ep), lbl)
+                                            for ep, lbl in items))
+
+
+def _sl_ctx(p):
+    return dict(p=p, sev=SEVERITIES, fac=FACILITIES, fields=SL_FIELDS, ops=SL_OPS, label=sl_source_label)
+
+
+@app.route("/syslog/messages")
+def syslog_messages():
+    from urllib.parse import urlencode
+    p = sl_params(request.args)
+    rows, total, err, sources = [], 0, "", []
+    try:
+        pg = max(1, int(request.args.get("pg", 1)))
+    except ValueError:
+        pg = 1
+    try:
+        conn = sl_db()
+        try:
+            sources = sl_sources_list(conn)
+            total = sl_count(conn, p, cap=100001)
+            where, a = sl_where(p)
+            with conn.cursor() as cur:
+                cur.execute(SL_SELECT + where + " ORDER BY m.received DESC, m.id DESC LIMIT %d OFFSET %d" % (SL_PAGE, (pg - 1) * SL_PAGE), a)
+                rows = cur.fetchall()
+        finally:
+            conn.close()
+    except Exception as e:
+        err = "Syslog store: %s" % e
+    qs = urlencode(sl_params_query(p))
+    return page("Syslog", SYSLOG_MESSAGES, sl_nav=sl_nav("syslog_messages"), action=url_for("syslog_messages"), rows=rows,
+                total_txt="100 000+" if total > 100000 else str(total), pages=max(1, min(500, -(-min(total, 100000) // SL_PAGE))),
+                pg=pg, qs=qs, qs_rule=urlencode(sl_params_query(p, with_time=False)), err=err, sources=sources,
+                formats=SL_FORMATS, user=g.get("user"), **_sl_ctx(p))
+
+
+def _user_email():
+    u = (g.get("user") or {}).get("name", "")
+    try:
+        lc = lnms_db()
+        with lc.cursor() as cur:
+            cur.execute("SELECT email FROM users WHERE username = %s", (u,))
+            r = cur.fetchone()
+        lc.close()
+        if r and r.get("email"):
+            return r["email"]
+    except Exception:
+        pass
+    return get_settings().get("notify_to", "")
+
+
+@app.route("/syslog/export", methods=["POST"])
+def syslog_export():
+    import tempfile
+    p = sl_params(request.args)
+    fmt = request.form.get("fmt", "txt")
+    fmt = fmt if fmt in SL_FORMATS else "txt"
+    grp = request.form.get("grp") == "1"
+    threshold = sl_export_threshold()
+    conn = sl_db()
+    try:
+        n = sl_count(conn, p, group=grp, cap=max(threshold, SL_XLSX_MAX) + 1)
+        if fmt == "xlsx" and n > SL_XLSX_MAX:
+            return page("Syslog", "<h2>Export refused</h2>{{ sl_nav|safe }}<div class='card err'>xlsx is limited to {{ m }} lines "
+                        "({{ n }}+ for this filter): choose csv, txt or jsonl, or narrow the filter.</div>",
+                        sl_nav=sl_nav("syslog_messages"), m=SL_XLSX_MAX, n=SL_XLSX_MAX, user=g.get("user"))
+        if n > threshold:
+            with db_lock, db() as dc:
+                cur = dc.execute("INSERT INTO export_jobs (created, username, mail_to, base_url, params, fmt, grp) VALUES (?,?,?,?,?,?,?)",
+                                 (now(), (g.get("user") or {}).get("name", "-"), _user_email(), request.host_url,
+                                  sl_params_json(p), fmt, 1 if grp else 0))
+                jid = cur.lastrowid
+            return redirect(url_for("syslog_exports", queued=jid))
+        fd, path = tempfile.mkstemp(suffix="." + fmt)
+        os.close(fd)
+        try:
+            sl_write_export(path, fmt, sl_export_rows(conn, p, grp), p, grp)
+            with open(path, "rb") as fh:
+                data = fh.read()
+        finally:
+            os.remove(path)
+    finally:
+        conn.close()
+    mime = {"txt": "text/plain", "csv": "text/csv", "jsonl": "application/x-ndjson",
+            "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}[fmt]
+    name = "syslog-%s.%s" % (datetime.now().strftime("%Y%m%d-%H%M%S"), fmt)
+    return Response(data, mimetype=mime, headers={"Content-Disposition": "attachment; filename=%s" % name})
+
+
+@app.route("/syslog/exports", methods=["GET", "POST"])
+def syslog_exports():
+    msg, err = "", False
+    if request.method == "POST" and request.form.get("delete", "").isdigit():
+        jid = int(request.form["delete"])
+        with db_lock, db() as dc:
+            r = dc.execute("SELECT file FROM export_jobs WHERE id = ?", (jid,)).fetchone()
+            if r and r["file"] and os.path.exists(r["file"]):
+                os.remove(r["file"])
+            dc.execute("DELETE FROM export_jobs WHERE id = ?", (jid,))
+        msg = "Export #%d deleted." % jid
+    elif request.args.get("queued"):
+        msg = ("Export #%s queued (more than %d lines): it runs in the background; a mail with the download link is sent "
+               "when it is ready." % (request.args.get("queued"), sl_export_threshold()))
+    with db() as dc:
+        jobs = [dict(r) for r in dc.execute("SELECT * FROM export_jobs ORDER BY id DESC LIMIT 100").fetchall()]
+    for j in jobs:
+        try:
+            j["desc"] = sl_describe(sl_params_load(j["params"]))
+        except Exception:
+            j["desc"] = ""
+    st = get_settings()
+    return page("Syslog", SYSLOG_EXPORTS, sl_nav=sl_nav("syslog_exports"), jobs=jobs, msg=msg, err=err, hb=human_bytes,
+                threshold=sl_export_threshold(st), keep=st.get("sl_export_keep_days", "7"), user=g.get("user"))
+
+
+@app.route("/syslog/exports/<int:jid>/download")
+def syslog_export_download(jid):
+    with db() as dc:
+        r = dc.execute("SELECT * FROM export_jobs WHERE id = ? AND status = 'done'", (jid,)).fetchone()
+    if not r or not r["file"] or not os.path.exists(r["file"]):
+        abort(404)
+    from flask import send_file
+    return send_file(r["file"], as_attachment=True, download_name=os.path.basename(r["file"]))
+
+
+@app.route("/syslog/rules", methods=["GET", "POST"])
+def syslog_rules():
+    msg, err = "", False
+    if request.method == "POST":
+        f = request.form
+        if f.get("delete", "").isdigit():
+            with db_lock, db() as dc:
+                dc.execute("DELETE FROM syslog_rules WHERE id = ?", (int(f["delete"]),))
+            msg = "Rule deleted."
+        elif f.get("save"):
+            p = sl_params(f)
+            p["from"], p["to"] = None, None
+
+            def num(k, d, lo, hi):
+                try:
+                    return max(lo, min(hi, int(f.get(k, d))))
+                except ValueError:
+                    return d
+            good, bad = parse_recipients(f.get("recipients", ""))
+            vals = (f.get("name", "").strip() or "Syslog rule", 1 if f.get("enabled") == "1" else 0, sl_params_json(p),
+                    num("min_count", 1, 1, 1000000), num("window_min", 5, 1, 1440), num("cooldown_min", 60, 0, 10080),
+                    "; ".join(good))
+            with db_lock, db() as dc:
+                if f.get("id", "").isdigit():
+                    dc.execute("UPDATE syslog_rules SET name=?, enabled=?, params=?, min_count=?, window_min=?, cooldown_min=?, "
+                               "recipients=? WHERE id=?", vals + (int(f["id"]),))
+                else:
+                    dc.execute("INSERT INTO syslog_rules (name, enabled, params, min_count, window_min, cooldown_min, recipients) "
+                               "VALUES (?,?,?,?,?,?,?)", vals)
+            msg, err = ("Rule saved." + (" Ignored addresses: %s" % ", ".join(bad) if bad else "")), bool(bad)
+    with db() as dc:
+        rules = [dict(r) for r in dc.execute("SELECT * FROM syslog_rules ORDER BY name").fetchall()]
+    for r in rules:
+        r["desc"] = sl_describe(dict(sl_params_load(r["params"]), **{"from": datetime.now(), "to": None})).split(", ", 1)[-1]
+    rule, p = {}, sl_params(request.args)
+    if request.args.get("edit", "").isdigit():
+        rule = next((r for r in rules if r["id"] == int(request.args["edit"])), {})
+        if rule:
+            p = sl_params_load(rule["params"])
+            p["from"] = datetime.now()
+    sources = []
+    try:
+        c = sl_db()
+        sources = sl_sources_list(c)
+        c.close()
+    except Exception as e:
+        msg, err = (msg + " Syslog store: %s" % e).strip(), True
+    return page("Syslog", SYSLOG_RULES, sl_nav=sl_nav("syslog_rules"), rules=rules, rule=rule, msg=msg, err=err,
+                sources=sources, action=url_for("syslog_rules"), user=g.get("user"), **_sl_ctx(p))
+
+
+@app.route("/syslog/setup")
+def syslog_setup():
+    srv = request.host.split(":")[0]
+    try:
+        tz = time.strftime("%Z (UTC%z)")
+    except Exception:
+        tz = "the server time zone"
+    return page("Syslog", SYSLOG_SETUP, sl_nav=sl_nav("syslog_setup"), devices=SL_SETUP_DEVICES, srv=srv, tz=tz,
+                user=g.get("user"))
+
+
 @app.route("/syslog")
 def syslog_page():
     st = get_settings()
     return page("Syslog", SYSLOG_PAGE, s=sl_status(), st=st, sev=SEVERITIES, keep=sl_keep_days(st), hb=human_bytes,
-                user=g.get("user"))
+                sl_nav=sl_nav("syslog_page"), user=g.get("user"))
 
 
 @app.route("/syslog/settings", methods=["GET", "POST"])
@@ -4750,6 +5512,11 @@ def syslog_settings():
             vals["sl_max_disk_pct"] = str(max(1, min(90, int(request.form.get("sl_max_disk_pct", "")))))
         except ValueError:
             msg, err = "Invalid disk percentage: kept unchanged.", True
+        for k, lo, hi in (("sl_export_threshold", 1000, 1000000), ("sl_export_keep_days", 1, 90)):
+            try:
+                vals[k] = str(max(lo, min(hi, int(request.form.get(k, "")))))
+            except ValueError:
+                pass
         save_settings(vals)
         msg = msg or "Saved. Applied at the next maintenance (every 15 minutes)."
     st = get_settings()
@@ -4764,7 +5531,8 @@ def syslog_settings():
     except Exception:
         pass
     return page("Syslog", SYSLOG_SETTINGS, st=st, msg=msg, err=err, sev=SEVERITIES, keep=sl_keep_days(st),
-                defaults=[DEFAULT_SETTINGS["sl_keep_%d" % i] for i in range(8)], lnms_purge=lnms_purge, user=g.get("user"))
+                defaults=[DEFAULT_SETTINGS["sl_keep_%d" % i] for i in range(8)], lnms_purge=lnms_purge, rec=sl_export_recommended(),
+                sl_nav=sl_nav("syslog_settings"), user=g.get("user"))
 
 
 @app.route("/mail", methods=["GET", "POST"])
@@ -5425,7 +6193,8 @@ IPM_TRACE = IPM_NAV + """
 # Access control (LibreNMS accounts) and IP-MAC routes
 # ---------------------------------------------------------------------------
 PUBLIC_ENDPOINTS = {"login", "logo", "static", "api_notify"}
-ADMIN_ENDPOINTS = {"syslog_settings", "mail_page", "index", "start_run", "script_edit", "script_delete", "settings_page", "ipm_collectors", "ipm_collectors_bulk",
+ADMIN_ENDPOINTS = {"syslog_settings", "syslog_export", "syslog_exports", "syslog_export_download", "syslog_rules",
+                   "syslog_setup", "mail_page", "index", "start_run", "script_edit", "script_delete", "settings_page", "ipm_collectors", "ipm_collectors_bulk",
                    "ipm_last_result",
                    "ipm_collector_edit", "ipm_refresh", "ipm_credentials", "ipm_credential_delete", "ipm_runs"}
 

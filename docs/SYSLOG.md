@@ -38,6 +38,38 @@ Maximum size: 25 % of the disk by default; above it the oldest days are deleted 
 severe first, today never. Maintenance every 15 minutes (partitions of the next 3 days, expired
 partitions, size limit, LibreNMS matching).
 
+## Consultation (admins and read-only users)
+
+NetCmd > Syslog > **Messages**: period, maximum severity, facility, sources (several), and conditions
+`field operator value` combined with AND (all) or OR (any). Fields: any text, message, program, tag,
+syslog hostname, source IP, LibreNMS device. Operators: contains, does not contain, equals, starts
+with, LIKE (`%` and `_`), regex, not regex (MariaDB REGEXP). 200 messages per page, newest first.
+The filter is in the page address: it can be bookmarked or sent.
+
+## Exports (admins)
+
+- Formats txt, csv (Excel-ready, UTF-8 BOM), xlsx, jsonl (one JSON object per line, for an AI or a SIEM).
+- *Group repetitions* (default): one line per identical message (source, severity, program, text) with
+  count, first and last time.
+- Up to the threshold (Settings, default 10 000 lines, advised value shown from the server memory):
+  immediate download. Above: background export (low priority, `netcmd-syslog` service), mail with the
+  download link to the user (LibreNMS account e-mail, otherwise the default recipients of the Mail page),
+  list in Syslog > Exports, files kept 7 days, gzip above 50 MB.
+- xlsx is refused above 10 000 lines.
+
+## Alert rules (admins)
+
+Syslog > Messages > *Alert rule from this filter*, or Syslog > Alert rules: the filter (without its
+period) + "at least N messages within M minutes" + pause after an alert + recipients (empty = default
+recipients). Checked every minute; the mail lists the last 20 matching messages and is sent with the
+provider of the Mail page.
+
+## Device setup
+
+Syslog > Device setup: configuration for Cisco IOS / IOS-XE, Catalyst 1300 / CBS, MikroTik RouterOS 7,
+pfSense, ESET PROTECT On-Prem, Linux rsyslog, with the address of this server filled in and the
+manufacturer source of each one.
+
 ## Check
 
 - NetCmd > Syslog: last write, size, days kept, sources, messages of the day per severity.
@@ -45,4 +77,5 @@ partitions, size limit, LibreNMS matching).
 - Test from a device or a PC: `logger -n <server> -P 514 -d -p local7.err "test"`.
 
 Measured on the L6 test server (4 vCPU): 100 000 messages over TCP stored in about 4 s; 20 000 UDP
-messages at about 10 000 per second, none lost (UDP receive buffer 16 MB).
+messages at about 10 000 per second, none lost (UDP receive buffer 16 MB); background export of
+30 000 lines in jsonl (7.7 MB) in a few seconds.

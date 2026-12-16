@@ -180,7 +180,10 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
   source, unknown ones created automatically), MariaDB store partitioned per day and severity.
 - **Syslog** page: reception state, size, sources, messages of the day; **Settings** (admins):
   retention per severity (40 / 20 / 5 / 1 days by default) and maximum share of the disk (25 %).
-- Details: [docs/SYSLOG.md](docs/SYSLOG.md). Consultation, filters and exports: next lot.
+- **Messages** with advanced filters (fields, contains / equals / LIKE / regex, AND / OR); **exports**
+  txt / csv / xlsx / jsonl with grouping of repetitions, background export with mail above a threshold;
+  **alert rules** (N messages in M minutes); **Device setup** (Cisco, C1300, MikroTik, pfSense, ESET).
+- Details: [docs/SYSLOG.md](docs/SYSLOG.md).
 
 ### Access
 
