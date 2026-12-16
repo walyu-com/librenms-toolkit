@@ -2464,16 +2464,16 @@ def sl_match_sources(conn):
     ip2dev = {}
     try:
         with lc.cursor() as cur:
-            cur.execute("SELECT device_id, hostname, sysName, INET6_NTOA(ip) AS ip FROM devices")
+            cur.execute("SELECT device_id, hostname, sysName, display, INET6_NTOA(ip) AS ip FROM devices")
             devs = cur.fetchall()
             for d in devs:
-                name = d["sysName"] or d["hostname"]
+                name = d["display"] or d["sysName"] or d["hostname"]
                 for key in (d["ip"], d["hostname"], d["sysName"]):
                     if key:
                         ip2dev.setdefault(str(key).lower(), (d["device_id"], name))
             try:
                 cur.execute("SELECT p.device_id, a.ipv4_address AS ip FROM ipv4_addresses a JOIN ports p ON p.port_id = a.port_id")
-                names = {d["device_id"]: (d["sysName"] or d["hostname"]) for d in devs}
+                names = {d["device_id"]: (d["display"] or d["sysName"] or d["hostname"]) for d in devs}
                 owners = collections.defaultdict(set)
                 for r in cur.fetchall():
                     owners[r["ip"]].add(r["device_id"])
@@ -2489,13 +2489,13 @@ def sl_match_sources(conn):
         del ip2dev[k]
     n = 0
     with conn.cursor() as cur:
-        cur.execute("SELECT id, ip, hostname, device_id FROM syslog_sources")
+        cur.execute("SELECT id, ip, hostname, device_id, lnms_name FROM syslog_sources")
         for r in cur.fetchall():
             m = ip2dev.get(r["ip"])
             if not m and _sl_ip_shared(r["ip"]):   # this server itself: match its syslog hostname
                 m = ip2dev.get((r["hostname"] or "").lower())
             dev, name = m if m else (None, "")
-            if dev != r["device_id"]:
+            if dev != r["device_id"] or (name or "") != (r.get("lnms_name") or ""):
                 cur.execute("UPDATE syslog_sources SET device_id = %s, lnms_name = %s WHERE id = %s", (dev, name or "", r["id"]))
                 n += 1
     return "%d source(s) relinked" % n
