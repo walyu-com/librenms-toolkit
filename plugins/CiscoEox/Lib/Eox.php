@@ -49,6 +49,7 @@ iosxe|17.3|2023-03-31|2023-09-30|2027-03-31|https://www.cisco.com/c/en/us/produc
 iosxe|17.12|2026-03-30|2027-09-30|2028-03-31|https://www.cisco.com/c/en/us/products/collateral/ios-nx-os-software/ios-xe-17/ios-xe-17-12-x-eol.html
 iosxe|17.16|2026-01-13|2026-01-13|2028-06-30|https://www.cisco.com/c/en/us/products/collateral/ios-nx-os-software/ios-xe-17/ios-xe-17-16-x-eol.html
 ios|15.2(4)E|2019-05-01|2020-04-30|2023-04-30|https://www.cisco.com/c/en/us/products/collateral/switches/catalyst-4500-series-switches/eos-eol-notice-c51-739919.html
+ios|15.2(2)E|2017-05-01|2019-05-01|2022-04-30|https://www.cisco.com/c/en/us/products/collateral/switches/catalyst-4500-series-switches/eos-eol-notice-c51-738124.html
 TXT;
 
     public static function supports(string $os): bool
