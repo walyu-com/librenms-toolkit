@@ -88,7 +88,7 @@ Save, then **Send test mail**. Errors are shown as returned by Microsoft, for ex
 
 ## 5. LibreNMS alert transport
 
-1. NetCmd **Mail** page: **Generate a new notify token**; copy it (shown once, stored hashed).
+1. NetCmd **Mail** page: **Generate notify token**; the ready-to-paste line `X-NetCmd-Token=...` is then shown in the *headers* row (admins only).
 2. LibreNMS **Alerts > Alert Transports > Create alert transport**, Transport type **API**:
 
 | Field | Value |

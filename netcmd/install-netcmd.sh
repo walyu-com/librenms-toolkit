@@ -456,6 +456,7 @@ DEFAULT_SETTINGS = {
     "m365_cert": "",              # public certificate (PEM)
     "m365_key": "",               # private key (PEM), encrypted with cred.key
     "notify_token": "",           # SHA-256 of the /api/notify token
+    "notify_token_enc": "",       # same token, encrypted with cred.key (shown to admins on the Mail page)
     "notify_to": "",              # default recipients of the LibreNMS alerts
     "notify_prefix": "[LibreNMS]",
     "mail_log_days": "90",
@@ -3623,7 +3624,6 @@ DEVICES = """
 MAIL_PAGE = """
 <h2>Mail - Microsoft 365 connector</h2>
 {% if msg %}<div class="card {{ 'err' if err else 'ok' }}">{{ msg }}</div>{% endif %}
-{% if new_token %}<div class="card ok"><b>New notify token</b> (shown once, copy it now into the LibreNMS transport below):<br><code style="user-select:all">{{ new_token }}</code></div>{% endif %}
 <form method="post" class="card" style="max-width:900px" autocomplete="off">
  <input type="hidden" name="action" value="save">
  <p class="mut">Mail is sent with Microsoft Graph (sendMail, application permission Mail.Send, admin consent). Status:
@@ -3661,11 +3661,11 @@ MAIL_PAGE = """
   <tr><td>API Method</td><td><code>POST</code> (Send as form: unticked)</td></tr>
   <tr><td>API URL</td><td><code style="user-select:all">{{ notify_url }}</code></td></tr>
   <tr><td>Options</td><td>empty = default recipients above, or <code>to=a@domain.com;b@domain.com</code></td></tr>
-  <tr><td>headers</td><td><code>X-NetCmd-Token=</code>&lt;notify token&gt; {% if st.notify_token %}(a token exists; generate a new one only to replace it){% else %}<b>(no token yet: generate one below)</b>{% endif %}</td></tr>
+  <tr><td>headers</td><td>{% if notify_header %}<code style="user-select:all">{{ notify_header }}</code> (copy this whole line){% elif st.notify_token %}<b>token created by an earlier version and not readable: generate a new one below</b>{% else %}<b>no token yet: click "Generate notify token" below</b>{% endif %}</td></tr>
   <tr><td>body</td><td><pre style="margin:0;user-select:all">{{ body_template }}</pre></td></tr>
  </table>
- <form method="post" style="margin-top:8px" onsubmit="return confirm('Generate a new notify token? The current one stops working.')">
-  <input type="hidden" name="action" value="token"><button type="submit" class="sec">Generate a new notify token</button></form>
+ <form method="post" style="margin-top:8px" {% if notify_header %}onsubmit="return confirm('Generate a new notify token? The current one stops working.')"{% endif %}>
+  <input type="hidden" name="action" value="token"><button type="submit" class="sec">Generate {{ 'a new ' if notify_header else '' }}notify token</button></form>
 </div>
 <div class="card">
  <h3>Mail log (last 200)</h3>
@@ -3967,14 +3967,18 @@ def mail_page():
                 msg, err = ("Test mail sent to %s." % ", ".join(good), False) if ok else ("Test mail failed: %s" % e, True)
         elif action == "token":
             new_token = secrets.token_urlsafe(32)
-            save_settings({"notify_token": hashlib.sha256(new_token.encode()).hexdigest()})
-            msg = "New notify token generated: update the LibreNMS transport header."
+            save_settings({"notify_token": hashlib.sha256(new_token.encode()).hexdigest(), "notify_token_enc": cred_enc(new_token)})
+            msg = "Notify token generated: copy the headers line below into the LibreNMS transport."
     st = get_settings()
     with db() as conn:
         rows = [dict(r) for r in conn.execute("SELECT * FROM mail_log ORDER BY id DESC LIMIT 200").fetchall()]
     notify_url = "http://127.0.0.1:%s/api/notify" % PORT
+    try:
+        notify_header = "X-NetCmd-Token=" + cred_dec(st.get("notify_token_enc", "")) if st.get("notify_token_enc") else ""
+    except Exception:
+        notify_header = ""
     return page("Mail", MAIL_PAGE, st=st, msg=msg, err=err, new_token=new_token, test_to=test_to, log=rows,
-                missing=m365_missing(m365_config(st)), notify_url=notify_url, body_template=NOTIFY_BODY_TEMPLATE,
+                missing=m365_missing(m365_config(st)), notify_url=notify_url, notify_header=notify_header, body_template=NOTIFY_BODY_TEMPLATE,
                 user=g.get("user"))
 
 
