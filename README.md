@@ -42,7 +42,8 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
 - Device list from the LibreNMS API (`/api/v0/devices`), filtered by OS (default `ios,iosxe,ciscosb,routeros`), with
   LibreNMS device groups as filter, sort by name or IP, preselection with `/?ip=<address>`;
   Telnet, SSH and History links on each device.
-- Commands sent as typed with Netmiko, in parallel; `enable` handling (login password or a specific
+- Commands sent as typed with Netmiko, in parallel (installed as `netmiko[par4]`, Paramiko 4.x: Paramiko 5 has no
+  SHA-1 key exchange and older Cisco IOS offer only those, v19.7.3); `enable` handling (login password or a specific
   enable password).
 - Any device prompt (exec, config, config-xxx) ends a command; `[confirm]`, `[yes/no]` and
   `... [default]?` questions too. An empty line in the command list sends Enter (default answer).
