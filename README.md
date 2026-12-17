@@ -115,6 +115,13 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
   the port with the fewest MAC addresses in the last pass of its switch (in a switched tree, a port
   towards the MAC carries at least the MACs of the final port), then the most recent sighting. A trunk towards a host (VMware ESXi, access point, IP phone) stays a possible
   location. The search page lists every port where the MAC is seen, with its MAC count and role.
+  - Wi-Fi clients (v19.7.5): when the CDP / LLDP neighbor of the chosen port is an access point (LibreNMS
+    device of type wireless), the location reads "Wi-Fi via <AP>". Random MAC addresses (locally administered
+    bit set: private Wi-Fi addresses of phones and computers, virtual machines) carry a "random" tag; List / DB
+    and MACs without IP can hide them or show them only.
+  - UniFi AP ARP caches (v19.7.5): every AP of a VLAN keeps the IP of a roaming client and LibreNMS keeps these
+    rows without date. Per MAC, the IP learned last stays active; an older IP known only from AP caches ends
+    ("superseded" event) once the newer one is known for 8 hours (Settings).
   - Probable uplink (v19.2): a port with at least 10 MAC addresses (Settings), even without CDP / LLDP
     neighbor (e.g. the uplink of a non-Cisco switch known only through the LibreNMS FDB). When every active
     sighting of a MAC is on a probable uplink or a link to a known switch, its last access port (switch MAC
