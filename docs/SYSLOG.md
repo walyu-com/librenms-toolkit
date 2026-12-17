@@ -40,7 +40,12 @@ partitions, size limit, LibreNMS matching).
 
 ## Consultation (admins and read-only users)
 
-NetCmd > Syslog > **Messages**: period, maximum severity, facility, sources (several), and conditions
+NetCmd > Syslog > **Last Messages** (v19.7): the 300 newest messages matching the column filters, run
+by the database: funnel right of each title (Received: start and end date-time; Severity, Source, IP,
+Program: lists with several choices and a search box; Message: contains). Click a title: ascending,
+descending, no sort. **Reset** removes the filters and the sort. The filters are in the page address.
+
+NetCmd > Syslog > **View and Export**: period, maximum severity, facility, sources (several), and conditions
 `field operator value` combined with AND (all) or OR (any). Fields: any text, message, program, tag,
 syslog hostname, source IP, LibreNMS device. Operators: contains, does not contain, equals, starts
 with, LIKE (`%` and `_`), regex, not regex (MariaDB REGEXP). 200 messages per page, newest first.
@@ -64,9 +69,9 @@ period) + "at least N messages within M minutes" + pause after an alert + recipi
 recipients). Checked every minute; the mail lists the last 20 matching messages and is sent with the
 provider of the Mail page.
 
-## Device setup
+## Setup your devices
 
-Syslog > Device setup: configuration for Cisco IOS / IOS-XE, Catalyst 1300 / CBS, MikroTik RouterOS 7,
+Syslog > Setup your devices: configuration for Cisco IOS / IOS-XE, Catalyst 1300 / CBS, MikroTik RouterOS 7,
 pfSense, ESET PROTECT On-Prem, Linux rsyslog, with the address of this server filled in and the
 manufacturer source of each one.
 

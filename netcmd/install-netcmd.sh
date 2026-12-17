@@ -2351,6 +2351,190 @@ def m365_send(to_list, subject, body, source="netcmd", html=False):
 
 # ---- SMTP and Gmail providers -----------------------------------------------
 GMAIL_HOST, GMAIL_PORT = "smtp.gmail.com", 587
+# ---- BEGIN M365_SETUP_PS1 (copy of netcmd/netcmd-m365-setup.ps1) ----
+M365_SETUP_PS1 = r'''<#
+.SYNOPSIS
+  netcmd-m365-setup.ps1 - prepares a Microsoft 365 tenant for the NetCmd mail connector (v19.6).
+
+.DESCRIPTION
+  Run once per tenant by a Microsoft 365 administrator (Application Administrator in Entra ID and
+  Organization Management in Exchange Online). The script:
+    1. creates (or reuses) the Entra ID application and adds a client secret;
+    2. creates (or reuses) the shared mailbox used as sender (no licence needed);
+    3. allows the application to send ONLY from that mailbox (Exchange RBAC for Applications,
+       no Mail.Send permission in Entra ID);
+    4. checks the restriction (InScope True for the sender, False for another mailbox);
+    5. prints ONE configuration block to paste in NetCmd > Mail (also copied to the clipboard).
+
+  Sign-in: Microsoft Graph with a device code (browser, no Windows account broker), Exchange Online
+  with -DisableWAM. If a Windows window "Stay signed in to all your apps" appears anyway, untick
+  "Allow my organization to manage my device" and choose "No, sign in to this app only".
+
+.EXAMPLE
+  .\netcmd-m365-setup.ps1 -Sender netcmd@contoso.com -Name "NetCmd - NMS01"
+
+.NOTES
+  (C) 2026 Walyu PTE LTD - Apache License 2.0 - https://github.com/walyu-com/librenms-toolkit
+  Requires the modules Microsoft.Graph.Applications and ExchangeOnlineManagement (3.7.2 or later);
+  missing modules are installed for the current user after confirmation.
+  Exchange can take 30 minutes to 2 hours to apply a new RBAC assignment: a first test mail may be
+  refused with ErrorAccessDenied during that time.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)][string]$Sender,
+    [string]$Name = "NetCmd",
+    [string]$MailboxName = "NetCmd",
+    [int]$SecretMonths = 24,
+    [string]$TenantId
+)
+
+$ErrorActionPreference = "Stop"
+
+function Write-Step([string]$Text) { Write-Host ""; Write-Host "== $Text" -ForegroundColor Cyan }
+function Write-Ok([string]$Text) { Write-Host "   OK   $Text" -ForegroundColor Green }
+function Write-Warn2([string]$Text) { Write-Host "   WARN $Text" -ForegroundColor Yellow }
+
+function Use-Module2([string]$Module, [string]$MinVersion) {
+    $m = Get-Module -ListAvailable -Name $Module | Sort-Object Version -Descending | Select-Object -First 1
+    if (-not $m -or ($MinVersion -and $m.Version -lt [version]$MinVersion)) {
+        $a = Read-Host "Module $Module ($MinVersion or later) missing. Install it for the current user? (y/n)"
+        if ($a -ne "y") { throw "Module $Module required." }
+        Install-Module $Module -Scope CurrentUser -Force -AllowClobber
+    }
+    Import-Module $Module -ErrorAction Stop
+}
+
+if ($Sender -notmatch '^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$') { throw "Sender must be a mail address, for example netcmd@contoso.com" }
+if ($SecretMonths -lt 1 -or $SecretMonths -gt 24) { throw "SecretMonths must be between 1 and 24." }
+$ScopeName = "$Name sender"
+
+Write-Step "Modules"
+Use-Module2 "Microsoft.Graph.Applications" ""
+Use-Module2 "ExchangeOnlineManagement" "3.7.2"
+Write-Ok "Microsoft.Graph.Applications and ExchangeOnlineManagement loaded"
+
+# ---------------------------------------------------------------------------
+Write-Step "Microsoft Graph sign-in (device code: open the link shown and enter the code)"
+$gp = @{ Scopes = @("Application.ReadWrite.All"); UseDeviceAuthentication = $true; NoWelcome = $true; ContextScope = "Process" }
+if ($TenantId) { $gp.TenantId = $TenantId }
+Connect-MgGraph @gp
+$ctx = Get-MgContext
+$TenantId = $ctx.TenantId
+Write-Ok "Tenant $TenantId, signed in as $($ctx.Account)"
+
+Write-Step "Entra ID application '$Name'"
+$app = Get-MgApplication -Filter "displayName eq '$($Name -replace "'", "''")'" -All | Select-Object -First 1
+if ($app) {
+    Write-Ok "existing application reused (client ID $($app.AppId))"
+} else {
+    $app = New-MgApplication -DisplayName $Name -SignInAudience "AzureADMyOrg" `
+        -Notes "NetCmd mail connector (Graph sendMail). Mail.Send granted by Exchange RBAC for Applications, scope '$ScopeName'."
+    Write-Ok "application created (client ID $($app.AppId))"
+}
+$sp = Get-MgServicePrincipal -Filter "appId eq '$($app.AppId)'" | Select-Object -First 1
+if (-not $sp) {
+    $sp = New-MgServicePrincipal -AppId $app.AppId
+    Write-Ok "enterprise application created (object ID $($sp.Id))"
+} else {
+    Write-Ok "enterprise application found (object ID $($sp.Id))"
+}
+
+# Mail.Send granted in Entra ID would cancel the mailbox restriction (Entra and Exchange grants add up)
+$graphSp = Get-MgServicePrincipal -Filter "appId eq '00000003-0000-0000-c000-000000000000'" | Select-Object -First 1
+$mailSendRole = $graphSp.AppRoles | Where-Object { $_.Value -eq "Mail.Send" } | Select-Object -First 1
+$entraGrant = Get-MgServicePrincipalAppRoleAssignment -ServicePrincipalId $sp.Id -All |
+    Where-Object { $_.AppRoleId -eq $mailSendRole.Id }
+if ($entraGrant) {
+    Write-Warn2 "Mail.Send is granted in Entra ID: the application can send from ANY mailbox."
+    Write-Warn2 "Remove it in Entra ID > App registrations > $Name > API permissions to keep the restriction."
+}
+
+$end = (Get-Date).AddMonths($SecretMonths)
+$newCred = Add-MgApplicationPassword -ApplicationId $app.Id -PasswordCredential @{ DisplayName = "netcmd $(Get-Date -Format yyyy-MM-dd)"; EndDateTime = $end }
+$Secret = $newCred.SecretText
+Write-Ok "client secret created, expires $($end.ToString('yyyy-MM-dd')) (renew before that date)"
+Disconnect-MgGraph | Out-Null
+
+# ---------------------------------------------------------------------------
+Write-Step "Exchange Online sign-in"
+Connect-ExchangeOnline -DisableWAM -ShowBanner:$false
+Write-Ok "connected"
+
+Write-Step "Sender mailbox $Sender"
+$mbx = Get-Mailbox -Identity $Sender -ErrorAction SilentlyContinue
+if ($mbx) {
+    Write-Ok "existing mailbox reused ($($mbx.RecipientTypeDetails))"
+} else {
+    $null = New-Mailbox -Shared -Name $MailboxName -DisplayName $MailboxName -PrimarySmtpAddress $Sender -WarningAction SilentlyContinue
+    Write-Host "   shared mailbox created, waiting for replication" -NoNewline
+    for ($i = 0; $i -lt 30 -and -not $mbx; $i++) {
+        Start-Sleep -Seconds 10; Write-Host "." -NoNewline
+        $mbx = Get-Mailbox -Identity $Sender -ErrorAction SilentlyContinue
+    }
+    Write-Host ""
+    if (-not $mbx) { throw "Mailbox $Sender not visible after 5 minutes: run the script again later (it reuses what exists)." }
+    Write-Ok "shared mailbox ready"
+}
+
+Write-Step "Exchange RBAC for Applications (send only from $Sender)"
+if (-not (Get-ServicePrincipal -Identity $sp.Id -ErrorAction SilentlyContinue)) {
+    $null = New-ServicePrincipal -AppId $app.AppId -ObjectId $sp.Id -DisplayName $Name
+    Write-Ok "Exchange service principal created"
+} else {
+    Write-Ok "Exchange service principal found"
+}
+$filter = "PrimarySmtpAddress -eq '$($mbx.PrimarySmtpAddress)'"
+$scope = Get-ManagementScope -Identity $ScopeName -ErrorAction SilentlyContinue
+if (-not $scope) {
+    $null = New-ManagementScope -Name $ScopeName -RecipientRestrictionFilter $filter
+    Write-Ok "management scope '$ScopeName' created"
+} elseif ($scope.RecipientFilter -ne $filter) {
+    Set-ManagementScope -Identity $ScopeName -RecipientRestrictionFilter $filter
+    Write-Ok "management scope '$ScopeName' updated"
+} else {
+    Write-Ok "management scope '$ScopeName' found"
+}
+$ra = Get-ManagementRoleAssignment -Role "Application Mail.Send" -ErrorAction SilentlyContinue |
+    Where-Object { [string]$_.RoleAssignee -eq [string]$sp.Id -or [string]$_.RoleAssigneeName -eq [string]$sp.Id -or [string]$_.App -eq [string]$sp.Id }
+if (-not $ra) {
+    try {
+        $null = New-ManagementRoleAssignment -App $sp.Id -Role "Application Mail.Send" -CustomResourceScope $ScopeName
+        Write-Ok "role 'Application Mail.Send' assigned on scope '$ScopeName'"
+    } catch {
+        if ($_.Exception.Message -match "already exists") { Write-Ok "role 'Application Mail.Send' already assigned" } else { throw }
+    }
+} else {
+    Write-Ok "role 'Application Mail.Send' already assigned"
+}
+
+Write-Step "Check"
+$t1 = Test-ServicePrincipalAuthorization -Identity $sp.Id -Resource $mbx.PrimarySmtpAddress |
+    Where-Object { $_.RoleName -eq "Application Mail.Send" } | Select-Object -First 1
+if ($t1.InScope) { Write-Ok "$($mbx.PrimarySmtpAddress): InScope True" } else { Write-Warn2 "$($mbx.PrimarySmtpAddress): InScope False" }
+$other = Get-Mailbox -RecipientTypeDetails UserMailbox -ResultSize 5 | Where-Object { $_.PrimarySmtpAddress -ne $mbx.PrimarySmtpAddress } | Select-Object -First 1
+if ($other) {
+    $t2 = Test-ServicePrincipalAuthorization -Identity $sp.Id -Resource $other.PrimarySmtpAddress |
+        Where-Object { $_.RoleName -eq "Application Mail.Send" } | Select-Object -First 1
+    if ($t2 -and $t2.InScope) { Write-Warn2 "$($other.PrimarySmtpAddress): InScope True (restriction not effective)" }
+    else { Write-Ok "$($other.PrimarySmtpAddress): InScope False (other mailboxes refused)" }
+}
+Disconnect-ExchangeOnline -Confirm:$false | Out-Null
+
+# ---------------------------------------------------------------------------
+$block = [ordered]@{ tenant = $TenantId; client = $app.AppId; sender = [string]$mbx.PrimarySmtpAddress; secret = $Secret } |
+    ConvertTo-Json -Compress
+try { Set-Clipboard -Value $block; $clip = " (also copied to the clipboard)" } catch { $clip = "" }
+Write-Step "Configuration block for NetCmd > Mail > Microsoft 365 > Paste$clip"
+Write-Host ""
+Write-Host $block -ForegroundColor White
+Write-Host ""
+Write-Host "Then: Save, Send test mail, Create LibreNMS transport."
+Write-Host "Exchange may need 30 minutes to 2 hours before the first mail is accepted (ErrorAccessDenied until then)."
+'''
+# ---- END M365_SETUP_PS1 ----
+
+
 MAIL_PROVIDERS = (("m365", "Microsoft 365 (Graph)"), ("smtp", "SMTP server"), ("gmail", "Gmail (app password)"))
 
 
@@ -2391,6 +2575,41 @@ def mail_missing(st=None):
     if c["user"] and not c["password"]:
         miss.append("SMTP password")
     return miss
+
+
+def mail_summary(st=None):
+    """Rows (label, value, ok) describing the active mail configuration, for the top of the Mail page."""
+    st = st or get_settings()
+    prov = st.get("mail_provider") or "m365"
+    rows = [("Provider", dict(MAIL_PROVIDERS).get(prov, prov), True)]
+    if prov == "m365":
+        c = m365_config(st)
+        rows += [("Tenant ID", c["tenant"] or "missing", bool(c["tenant"])),
+                 ("Client ID", c["client"] or "missing", bool(c["client"])),
+                 ("Sender mailbox", c["sender"] or "missing", bool(c["sender"])),
+                 ("Authentication", "certificate" if c["auth"] == "cert" else "client secret", True)]
+        if c["auth"] == "cert":
+            rows += [("Certificate", "stored" if c["cert"] else "missing", bool(c["cert"])),
+                     ("Private key", "stored (encrypted)" if c["key"] else "missing", bool(c["key"]))]
+        else:
+            rows.append(("Client secret", "unreadable (cred.key changed): enter it again" if c.get("decrypt_error")
+                         else ("stored (encrypted)" if c["secret"] else "missing"), bool(c["secret"])))
+    else:
+        c = smtp_config(st)
+        if prov == "gmail":
+            rows += [("Gmail address", c["user"] or "missing", bool(c["user"])),
+                     ("App password", "stored (encrypted)" if c["password"] else "missing", bool(c["password"])),
+                     ("Server", "%s:%s STARTTLS" % (c["host"], c["port"]), True)]
+        else:
+            rows += [("SMTP server", ("%s:%s %s" % (c["host"], c["port"], c["security"].upper())) if c["host"] else "missing", bool(c["host"])),
+                     ("From address", c["from"] or "missing", bool(c["from"])),
+                     ("User", c["user"] or "(no authentication)", True)]
+            if c["user"]:
+                rows.append(("Password", "stored (encrypted)" if c["password"] else "missing", bool(c["password"])))
+    good, bad = parse_recipients(st.get("notify_to", ""))
+    rows.append(("Default recipients", "; ".join(good) or "none (alerts need the option to=)", bool(good) and not bad))
+    rows.append(("Subject prefix", st.get("notify_prefix", "") or "-", True))
+    return rows
 
 
 def smtp_send(to_list, subject, body, source="netcmd"):
@@ -4626,6 +4845,7 @@ button:disabled{opacity:.55;cursor:not-allowed}
 header .user{color:#9fb0c8;font-size:13px}
 table.sx th.so{cursor:pointer;user-select:none;white-space:nowrap}table.sx th.so:hover{background:#e3e8ef}
 table.sx th .ar{color:var(--acc);font-size:11px;margin-left:4px}
+table.msum td:first-child{width:190px;color:var(--mut)}
 </style></head><body>
 <header><span class="brand"><img src="{{ url_for('logo', v=logo_ver) }}" alt=""><b>NetCmd</b></span>
 <nav class="mn">
@@ -5134,8 +5354,19 @@ MAIL_PAGE = """
 <h2>Mail</h2>
 {% if msg %}<div class="card {{ 'err' if err else 'ok' }}">{{ msg }}</div>{% endif %}
 <div class="card" style="max-width:900px">
- <h3>1. Sending</h3>
+ <h3>Current configuration</h3>
  <p>Status: {% if missing %}<b style="color:var(--err)">not configured</b> - missing: {{ missing|join(', ') }}{% else %}<b style="color:var(--ok)">ready</b> ({{ provider_label }}){% endif %}</p>
+ <table class="msum">{% for lbl, val, ok in summary %}<tr><td>{{ lbl }}</td><td{% if not ok %} style="color:var(--err);font-weight:600"{% endif %}>{{ val }}</td></tr>{% endfor %}
+  <tr><td>Last test</td><td>{% if last_test %}{{ last_test.ts }} to {{ last_test.recipients }}: {% if last_test.status == 'sent' %}<b style="color:var(--ok)">sent</b>{% else %}<b style="color:var(--err)">{{ last_test.status }}</b> <span style="color:var(--err)">{{ last_test.error }}</span>{% endif %}{% else %}<span class="mut">never tested</span>{% endif %}</td></tr>
+  <tr><td>Last mail</td><td>{% if last_mail %}{{ last_mail.ts }} ({{ last_mail.source }}): {% if last_mail.status == 'sent' %}<span style="color:var(--ok)">sent</span>{% else %}<span style="color:var(--err)">{{ last_mail.status }} - {{ last_mail.error }}</span>{% endif %}{% else %}<span class="mut">none</span>{% endif %}</td></tr>
+ </table>
+ <form method="post" class="bar" style="margin-top:10px">
+  <input type="hidden" name="action" value="test">
+  <input type="text" name="test_to" value="{{ test_to or st.notify_to }}" placeholder="recipient@domain.com" style="min-width:320px"><button type="submit">Test this configuration</button>
+ </form>
+</div>
+<div class="card" style="max-width:900px">
+ <h3>1. Sending</h3>
  <form method="post" autocomplete="off">
   <input type="hidden" name="action" value="save">
   <label>Send with</label>
@@ -5143,6 +5374,17 @@ MAIL_PAGE = """
    {% for k, lbl in providers %}<option value="{{ k }}" {{ 'selected' if st.mail_provider == k }}>{{ lbl }}</option>{% endfor %}
   </select>
   <div class="mp" data-p="m365">
+   <div class="card" style="background:var(--bg);margin:8px 0">
+    <b>Microsoft 365 setup script</b> - <a href="{{ url_for('mail_m365_script') }}" download>download netcmd-m365-setup.ps1</a>
+    <ol style="margin:6px 0 0 18px;padding:0">
+     <li>On a Windows PC, as a Microsoft 365 administrator (Application Administrator in Entra ID and Organization Management in Exchange), open PowerShell 7 or Windows PowerShell 5.1.</li>
+     <li>Go to the download folder and unblock the file: <code>Unblock-File .\netcmd-m365-setup.ps1</code> (if needed for this window only: <code>Set-ExecutionPolicy -Scope Process Bypass</code>).</li>
+     <li>Run it with the sender address to create: <code>.\netcmd-m365-setup.ps1 -Sender netcmd@yourdomain.com -Name "NetCmd - {{ host_name }}"</code></li>
+     <li>Sign in when asked (a code in the browser for Graph, then Exchange Online). Missing PowerShell modules are installed for the current user after confirmation. If Windows proposes "Stay signed in to all your apps", untick "Allow my organization to manage my device" and choose "No, sign in to this app only".</li>
+     <li>The script creates the application, its secret, the shared mailbox and the restriction "send only from this mailbox", checks it, then prints a configuration block (also copied to the clipboard).</li>
+     <li>Paste that block below, Save, then "Test this configuration". Exchange can take 30 minutes to 2 hours to apply the restriction: a first test may fail with ErrorAccessDenied.</li>
+    </ol>
+   </div>
    <label>Paste the configuration block printed by netcmd-m365-setup.ps1</label>
    <textarea name="m365_block" rows="3" style="min-height:0" placeholder='{"tenant":"...","client":"...","sender":"...","secret":"..."}'></textarea>
    <details style="margin-top:8px"><summary>Or enter the values one by one</summary>
@@ -5183,11 +5425,7 @@ MAIL_PAGE = """
   </div>
   <div class="bar"><button type="submit">Save</button></div>
  </form>
- <form method="post" class="bar" style="margin-top:10px">
-  <input type="hidden" name="action" value="test">
-  <input type="text" name="test_to" value="{{ test_to or st.notify_to }}" placeholder="recipient@domain.com" style="min-width:320px"><button type="submit">Send test mail</button>
- </form>
-</div>
+ </div>
 <div class="card" style="max-width:900px">
  <h3>2. LibreNMS alerts</h3>
  {% if lnms_err %}<p style="color:var(--err)">{{ lnms_err }}</p>
@@ -6129,13 +6367,22 @@ def mail_page():
     st = get_settings()
     with db() as conn:
         rows = [dict(r) for r in conn.execute("SELECT * FROM mail_log ORDER BY id DESC LIMIT 200").fetchall()]
+        lt = conn.execute("SELECT * FROM mail_log WHERE source LIKE 'test%' ORDER BY id DESC LIMIT 1").fetchone()
     tok = _dec(st.get("notify_token_enc", "")) if st.get("notify_token_enc") else ""
     tr, op_id, free, lerr = lnms_transport_status()
     return page("Mail", MAIL_PAGE, tab="mail", st=st, msg=msg, err=err, test_to=test_to, log=rows, providers=MAIL_PROVIDERS,
                 provider_label=dict(MAIL_PROVIDERS).get(st.get("mail_provider") or "m365"),
                 missing=mail_missing(st), notify_url="http://127.0.0.1:%s/api/notify" % PORT,
                 notify_header=("X-NetCmd-Token=" + tok) if tok else "", body_template=NOTIFY_BODY_TEMPLATE,
-                lnms_tr=tr, lnms_op=op_id, lnms_free=free, lnms_err=lerr, user=g.get("user"))
+                lnms_tr=tr, lnms_op=op_id, lnms_free=free, lnms_err=lerr, summary=mail_summary(st),
+                last_test=dict(lt) if lt else None, last_mail=rows[0] if rows else None,
+                host_name=request.host.split(":")[0], user=g.get("user"))
+
+
+@app.route("/mail/netcmd-m365-setup.ps1")
+def mail_m365_script():
+    return Response(M365_SETUP_PS1.replace("\n", "\r\n"), mimetype="text/plain",
+                    headers={"Content-Disposition": "attachment; filename=netcmd-m365-setup.ps1"})
 
 
 @app.route("/api/notify", methods=["POST"])
@@ -6824,7 +7071,7 @@ IPM_TRACE = IPM_NAV + """
 # ---------------------------------------------------------------------------
 PUBLIC_ENDPOINTS = {"login", "logo", "static", "api_notify"}
 ADMIN_ENDPOINTS = {"multi_page", "multi_preview", "multi_run", "run_cancel", "syslog_settings", "syslog_export", "syslog_exports", "syslog_export_download", "syslog_rules",
-                   "syslog_setup", "mail_page", "index", "start_run", "script_edit", "script_delete", "settings_page", "ipm_collectors", "ipm_collectors_bulk",
+                   "syslog_setup", "mail_page", "mail_m365_script", "index", "start_run", "script_edit", "script_delete", "settings_page", "ipm_collectors", "ipm_collectors_bulk",
                    "ipm_last_result",
                    "ipm_collector_edit", "ipm_refresh", "ipm_credentials", "ipm_credential_delete", "ipm_runs"}
 

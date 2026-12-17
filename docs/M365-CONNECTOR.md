@@ -1,4 +1,4 @@
-# NetCmd - Mail and LibreNMS alerts (v19.6)
+# NetCmd - Mail and LibreNMS alerts (v19.6, v19.7)
 
 NetCmd sends mail (LibreNMS alerts, and the NetCmd notifications of the next versions) with one of
 three providers, chosen on the **Mail** page (admins):
@@ -11,7 +11,9 @@ three providers, chosen on the **Mail** page (admins):
 
 ## Quick setup
 
-1. **Microsoft 365 only** - on a Windows PC, as tenant administrator:
+1. **Microsoft 365 only** - download the script from the Mail page (link *download
+   netcmd-m365-setup.ps1*, with the steps) or from this repository, then on a Windows PC, as tenant
+   administrator (`Unblock-File .\netcmd-m365-setup.ps1` first if Windows blocks it):
    ```powershell
    .\netcmd-m365-setup.ps1 -Sender netcmd@contoso.com -Name "NetCmd - <server>"
    ```
@@ -19,7 +21,8 @@ three providers, chosen on the **Mail** page (admins):
    restricts the application to that mailbox (Exchange RBAC for Applications), checks it, and prints
    one configuration block (also copied to the clipboard).
 2. NetCmd **Mail** page: *Send with* = the provider; for Microsoft 365 paste the block; set the
-   default recipients; **Save**; **Send test mail**.
+   default recipients; **Save**; **Test this configuration** (top of the page, which also shows the
+   current configuration with the missing values in red and the result of the last test).
 3. Same page, *LibreNMS alerts*: **Create LibreNMS transport** (tick *also use it for the alert rules
    that have no notification yet* to connect the existing rules).
 

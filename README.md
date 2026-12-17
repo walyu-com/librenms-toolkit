@@ -9,7 +9,7 @@ Companion tools for a [LibreNMS](https://www.librenms.org/) server managing Cisc
 | [NetCmd](netcmd/) | Standalone web app (Python, port 8090) | Send the same CLI commands to many Cisco devices (SSH / Telnet), with per-device history and outputs; MAC Trace (locate the switch port of a MAC address); IP-MAC history (which MAC used an IP address, and where, at any date) |
 | [CiscoEox](plugins/CiscoEox/) | LibreNMS local plugin | Cisco PSIRT advisories (openVuln API) and hardware / software End-of-Life dates on each device page; lifecycle report of all Cisco devices sorted by urgency of update or replacement |
 | [Comment](plugins/Comment/) | LibreNMS local plugin | Device notes with Markdown, simple HTML, line breaks, inline editor and a common first line |
-| [Netcmd](plugins/Netcmd/) | LibreNMS local plugin | Menu entry and device page links to NetCmd (new run, MAC trace, history) |
+| [Netcmd](plugins/Netcmd/) | LibreNMS local plugin | NetCmd menu in the LibreNMS top bar, device page links (new run, MAC trace, history, syslog, IP-MAC) |
 
 Developed for Ubuntu 26.04 with the current LibreNMS (Laravel 12, PHP 8.5).
 
@@ -164,11 +164,27 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
   runs only what is due. IP-MAC > Collectors > Last result: full transcript of the last pass of a
   collector (L3 and L2, `.txt`); run list (status, entries, duration, error) kept 30 days.
 
+### Menus and Multi Scripting (v19.7)
+
+- Drop-down menus (hover on a computer, click on a touch screen): **Scripting** (Common Scripting,
+  Multi Scripting, Scripts Library, History, Devices, Settings), **MAC/IP-Locate** (Trace, IP-MAC
+  search, List / DB, Conflicts, MACs without IP, Collectors, History, Settings), **Syslog** (Last
+  Messages, View and Export, Alerts, Status, Setup your devices, Exports, Settings); the gear opens
+  all the settings in tabs (General and Scripting, MAC/IP-Locate, Syslog, Mail, Collectors).
+- **Multi Scripting**: one script, one block per device, `{Conn x}` sequential, `{nConn x}` stages in
+  parallel, `{Wait n}`, `{Set var=value}` variables, preview, 5 s cancel window after a failed stage.
+  Details: [docs/MULTI-SCRIPTING.md](docs/MULTI-SCRIPTING.md).
+- LibreNMS: the Netcmd plugin adds a **NetCmd** menu to the LibreNMS top bar (file
+  `resources/views/menu/custom.blade.php`, not tracked by LibreNMS git) and, on every device page,
+  *Syslog of this device* and *IP-MAC of this device* (plus new run, MAC trace and history on the
+  network devices).
+
 ### Mail and LibreNMS alerts (v19.6)
 
 - **Mail** page (admins): send with Microsoft 365 (Graph), an SMTP server or Gmail (app password);
-  test mail, mail log. Secrets encrypted with `cred.key`.
-- Microsoft 365: `netcmd/netcmd-m365-setup.ps1` prepares the tenant (application, secret, shared
+  the top of the page shows the current configuration (missing values in red), the last test and
+  **Test this configuration** (v19.7); mail log. Secrets encrypted with `cred.key`.
+- Microsoft 365: `netcmd/netcmd-m365-setup.ps1` (also downloadable from the Mail page) prepares the tenant (application, secret, shared
   sender mailbox, Exchange RBAC restriction) and prints one block to paste in NetCmd.
 - **Create LibreNMS transport**: one click creates the LibreNMS API transport (and the alert operation
   on recent LibreNMS versions) that sends the alerts through NetCmd (`POST /api/notify`).
@@ -182,7 +198,9 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
   retention per severity (40 / 20 / 5 / 1 days by default) and maximum share of the disk (25 %).
 - **Messages** with advanced filters (fields, contains / equals / LIKE / regex, AND / OR); **exports**
   txt / csv / xlsx / jsonl with grouping of repetitions, background export with mail above a threshold;
-  **alert rules** (N messages in M minutes); **Device setup** (Cisco, C1300, MikroTik, pfSense, ESET).
+  **alert rules** (N messages in M minutes); **Setup your devices** (Cisco, C1300, MikroTik, pfSense, ESET).
+- **Last Messages** (v19.7): the 300 newest messages matching the column filters (date range,
+  severity / source / IP / program lists, message contains), sort per column, Reset.
 - Details: [docs/SYSLOG.md](docs/SYSLOG.md).
 
 ### Access
