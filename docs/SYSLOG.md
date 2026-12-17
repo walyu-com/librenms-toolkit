@@ -1,4 +1,4 @@
-# NetCmd - Syslog collector (v19.6)
+# NetCmd - Syslog collector (v19.6, v19.7.2)
 
 ## Flow
 
@@ -17,6 +17,21 @@ devices --UDP/TCP 514--> rsyslog --127.0.0.1:5514 (JSON)--> netcmd-syslog --> Ma
 - NetCmd keeps every source, LibreNMS device or not (ESET, RADIUS, servers...): a source is created
   by its first message, identified by its IP address, and linked to the LibreNMS device that owns
   that IP (main address or an interface address) every 15 minutes.
+
+## Cisco IOS / IOS-XE messages (v19.7.1)
+
+A Cisco message can start with a message counter (`logging message-counter syslog`), a sequence
+number (`service sequence-numbers`), an origin id and a timestamp with a time zone, before
+`%FACILITY-SEVERITY-MNEMONIC:`. rsyslog takes the first of these fields for the program name.
+NetCmd removes them, in its own store and in what it forwards to LibreNMS:
+
+| Field | Value |
+| --- | --- |
+| Program | `%FACILITY-SEVERITY-MNEMONIC`, for example `%SSH-3-NO_MATCH` |
+| Message | the text after the mnemonic |
+| Reported time | the device timestamp when present (year added when missing) |
+
+Counter and sequence numbers can therefore stay enabled on the switches.
 
 ## Store
 
@@ -74,6 +89,18 @@ provider of the Mail page.
 Syslog > Setup your devices: configuration for Cisco IOS / IOS-XE, Catalyst 1300 / CBS, MikroTik RouterOS 7,
 pfSense, ESET PROTECT On-Prem, Linux rsyslog, with the address of this server filled in and the
 manufacturer source of each one.
+
+Cisco IOS / IOS-XE (v19.7.2): the configuration sends to NetCmd through a discriminator that keeps the
+Smart Licensing messages, the typed configuration commands and the "Configured from" messages on the
+switch:
+
+```
+logging discriminator NETCMD facility drops SMART_LIC mnemonics drops CFGLOG_LOGGEDCMD|CONFIG_I
+logging host <server> discriminator NETCMD
+```
+
+On a switch whose management interface is in a VRF: `logging host <server> vrf <name> discriminator
+NETCMD` and `logging source-interface <interface> vrf <name>`.
 
 ## Check
 

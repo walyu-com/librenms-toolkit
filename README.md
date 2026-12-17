@@ -199,6 +199,9 @@ sudo mv /opt/librenms/app/Plugins/<Name> /root/<Name>.removed
 - **Messages** with advanced filters (fields, contains / equals / LIKE / regex, AND / OR); **exports**
   txt / csv / xlsx / jsonl with grouping of repetitions, background export with mail above a threshold;
   **alert rules** (N messages in M minutes); **Setup your devices** (Cisco, C1300, MikroTik, pfSense, ESET).
+- Cisco IOS / IOS-XE (v19.7.1): message counter, sequence number and time zone removed, program =
+  `%FACILITY-SEVERITY-MNEMONIC`, in NetCmd and in LibreNMS; Setup your devices sends through a
+  discriminator that keeps Smart Licensing and configuration messages on the switch (v19.7.2).
 - **Last Messages** (v19.7): the 300 newest messages matching the column filters (date range,
   severity / source / IP / program lists, message contains), sort per column, Reset.
 - Details: [docs/SYSLOG.md](docs/SYSLOG.md).
