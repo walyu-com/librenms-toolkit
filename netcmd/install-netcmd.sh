@@ -4585,7 +4585,7 @@ header .right{margin-left:auto}
 nav.mn{display:flex;gap:6px}.dd{position:relative}.dd .top{display:flex;align-items:center;gap:6px;padding:4px 8px;border-radius:4px}
 .dd .top:hover,.dd.open .top{background:#2c3446;color:#fff}
 .dd .menu{display:none;position:absolute;top:100%;left:0;min-width:220px;background:#1d2330;border:1px solid #2c3446;border-radius:0 0 6px 6px;padding:6px 0;z-index:60;box-shadow:0 6px 18px rgba(0,0,0,.25)}
-.dd .menu a{display:block;padding:7px 14px;white-space:nowrap}.dd .menu a:hover{background:#2c3446}
+.dd .menu a{display:flex;align-items:center;gap:8px;padding:7px 14px;white-space:nowrap}.dd .menu .mi{flex:none;opacity:.8}.dd .menu a:hover{background:#2c3446}
 @media(hover:hover){.dd:hover .menu{display:block}}.dd.open .menu{display:block}
 header .gear{display:flex;align-items:center}
 @media(max-width:760px){header{flex-wrap:wrap}nav.mn{order:3;width:100%}}
@@ -4626,9 +4626,9 @@ table.sx th .ar{color:var(--acc);font-size:11px;margin-left:4px}
 </style></head><body>
 <header><span class="brand"><img src="{{ url_for('logo', v=logo_ver) }}" alt=""><b>NetCmd</b></span>
 <nav class="mn">
- <div class="dd"><a class="top" href="{{ url_for('index') }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 17l6-5-6-5"/><path d="M12 19h8"/></svg> Scripting</a><div class="menu"><a href="{{ url_for('index') }}">Common Scripting</a>{% if user and user.role == 'admin' %}<a href="{{ url_for('multi_page') }}">Multi Scripting</a>{% endif %}<a href="{{ url_for('scripts_page') }}">Scripts Library</a><a href="{{ url_for('history', kind='scripting') }}">History</a><a href="{{ url_for('devices_page') }}">Devices</a><a href="{{ url_for('settings_page') }}">Settings</a></div></div>
- <div class="dd"><a class="top" href="{{ url_for('mactrace') }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="10" r="3"/><path d="M12 21s-7-6.5-7-11a7 7 0 0 1 14 0c0 4.5-7 11-7 11z"/></svg> MAC/IP-Locate</a><div class="menu"><a href="{{ url_for('mactrace') }}">Trace</a><a href="{{ url_for('ipm_search') }}">IP-MAC search</a><a href="{{ url_for('ipm_changes') }}">Changes</a><a href="{{ url_for('ipm_conflicts') }}">Conflicts</a><a href="{{ url_for('ipm_noip') }}">MACs without IP</a>{% if user and user.role == 'admin' %}<a href="{{ url_for('ipm_collectors') }}">Collectors</a>{% endif %}<a href="{{ url_for('history', kind='locate') }}">History</a><a href="{{ url_for('settings_page') }}#locate">Settings</a></div></div>
- <div class="dd"><a class="top" href="{{ url_for('syslog_last') }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 10h16M4 14h10M4 18h7"/></svg> Syslog</a><div class="menu"><a href="{{ url_for('syslog_last') }}">Last 1000 Messages</a><a href="{{ url_for('syslog_messages') }}">View and Export</a>{% if user and user.role == 'admin' %}<a href="{{ url_for('syslog_rules') }}">Alerts</a>{% endif %}<a href="{{ url_for('syslog_page') }}">Status</a>{% if user and user.role == 'admin' %}<a href="{{ url_for('syslog_setup') }}">Device setup</a><a href="{{ url_for('syslog_exports') }}">Exports</a><a href="{{ url_for('syslog_settings') }}">Settings</a>{% endif %}</div></div>
+ <div class="dd"><a class="top" href="{{ url_for('index') }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 17l6-5-6-5"/><path d="M12 19h8"/></svg> Scripting</a><div class="menu"><a href="{{ url_for('index') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 17l6-5-6-5"/><path d="M12 19h8"/></svg> Common Scripting</a>{% if user and user.role == 'admin' %}<a href="{{ url_for('multi_page') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="8.5" y="14" width="7" height="7" rx="1"/><path d="M6.5 10v2h11v-2M12 12v2"/></svg> Multi Scripting</a>{% endif %}<a href="{{ url_for('scripts_page') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg> Scripts Library</a><a href="{{ url_for('history', kind='scripting') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg> History</a><a href="{{ url_for('devices_page') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="6" width="20" height="8" rx="1"/><path d="M6 10h.01M10 10h.01M6 18h12"/></svg> Devices</a><a href="{{ url_for('settings_page') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg> Settings</a></div></div>
+ <div class="dd"><a class="top" href="{{ url_for('mactrace') }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="10" r="3"/><path d="M12 21s-7-6.5-7-11a7 7 0 0 1 14 0c0 4.5-7 11-7 11z"/></svg> MAC/IP-Locate</a><div class="menu"><a href="{{ url_for('mactrace') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="10" r="3"/><path d="M12 21s-7-6.5-7-11a7 7 0 0 1 14 0c0 4.5-7 11-7 11z"/></svg> Trace</a><a href="{{ url_for('ipm_search') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg> IP-MAC search</a><a href="{{ url_for('ipm_changes') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg> List / DB</a><a href="{{ url_for('ipm_conflicts') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4M12 17h.01"/></svg> Conflicts</a><a href="{{ url_for('ipm_noip') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></svg> MACs without IP</a>{% if user and user.role == 'admin' %}<a href="{{ url_for('ipm_collectors') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 17v3h16v-3"/></svg> Collectors</a>{% endif %}<a href="{{ url_for('history', kind='locate') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg> History</a><a href="{{ url_for('settings_page') }}#locate"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg> Settings</a></div></div>
+ <div class="dd"><a class="top" href="{{ url_for('syslog_last') }}"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 10h16M4 14h10M4 18h7"/></svg> Syslog</a><div class="menu"><a href="{{ url_for('syslog_last') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg> Last 1000 Messages</a><a href="{{ url_for('syslog_messages') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 4h18l-7 8v6l-4 2v-8z"/></svg> View and Export</a>{% if user and user.role == 'admin' %}<a href="{{ url_for('syslog_rules') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/></svg> Alerts</a>{% endif %}<a href="{{ url_for('syslog_page') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg> Status</a>{% if user and user.role == 'admin' %}<a href="{{ url_for('syslog_setup') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"/></svg> Setup your devices</a><a href="{{ url_for('syslog_exports') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 15V3M7 8l5-5 5 5"/><path d="M4 15v5h16v-5"/></svg> Exports</a><a href="{{ url_for('syslog_settings') }}"><svg class="mi" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg> Settings</a>{% endif %}</div></div>
 </nav>
 <span class="right"></span>{% if user and user.name != '-' %}<span class="user">{{ user.name }}{% if user.role != 'admin' %} (read only){% endif %}</span>{% endif %}<a class="gear" title="Settings" href="{{ url_for('settings_page') }}"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg></a>{% if user and user.name != '-' %}<a href="{{ url_for('logout') }}">Logout</a>{% endif %}</header>
 <main>{{ body|safe }}</main>
@@ -5331,7 +5331,7 @@ SYSLOG_RULES = """
 """
 
 SYSLOG_SETUP = """
-<h2>Syslog - Device setup</h2>
+<h2>Syslog - Setup your devices</h2>
 {{ sl_nav|safe }}
 <div class="card" style="max-width:1000px">
  <p>Send the logs to <b>{{ srv }}</b>, UDP or TCP port <b>514</b>. Replace <code>{{ srv }}</code> if the devices reach this server
@@ -5399,21 +5399,42 @@ SYSLOG_LAST = """
 {{ sl_nav|safe }}
 {% if err %}<div class="card err">{{ err }}</div>{% endif %}
 <div class="card">
- <div class="bar"><b>{{ rows|length }}</b> message(s), newest first <span class="mut">- click a column title to sort; type in the boxes under the titles to filter (all filters apply together)</span>
-  <a class="btn sec" href="{{ url_for('syslog_last') }}">Refresh</a></div>
- <table class="sx" id="slast" data-x="syslog-last"><thead><tr><th>Received</th><th>Severity</th><th>Source</th><th>IP</th><th>Program</th><th>Message</th></tr>
- <tr class="flt">{% for i in range(6) %}<td><input type="text" data-c="{{ i }}" placeholder="filter" style="padding:3px 5px"></td>{% endfor %}</tr></thead>
- <tbody>{% for r in rows %}<tr><td data-v="{{ r.received }}">{{ r.received|string|truncate(19, True, '') }}</td><td class="sev{{ r.sev }}" data-v="{{ r.sev }}">{{ r.sev }} {{ sev[r.sev] }}</td>
-  <td>{{ r.device or r.host }}</td><td class="mut">{{ r.ip }}</td><td>{{ r.program }}</td><td style="white-space:pre-wrap;word-break:break-word">{{ r.msg }}</td></tr>
+ <div class="bar"><b id="slcount">{{ rows|length }}</b> message(s) <span class="mut">- funnel: filter the column (all filters apply together); click a title: ascending, descending, no sort</span>
+  <button type="button" class="sec" id="slreset">Reset</button> <a class="btn sec" href="{{ url_for('syslog_last') }}">Refresh</a></div>
+ <table id="slast"><thead><tr>{% for t in ['Received', 'Severity', 'Source', 'IP', 'Program', 'Message'] %}
+  <th data-c="{{ loop.index0 }}"><span class="hd"><span class="tt">{{ t }}</span><span class="so">&#8661;</span><span class="fn" title="Filter"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 4h18l-7 8v6l-4 2v-8z"/></svg></span></span>
+  <input type="text" class="fi" placeholder="filter" style="display:none"></th>{% endfor %}</tr></thead>
+ <tbody>{% for r in rows %}<tr data-i="{{ loop.index0 }}"><td data-v="{{ r.received }}">{{ r.received|string|truncate(19, True, '') }}</td><td class="sev{{ r.sev }}" data-v="{{ r.sev }}">{{ r.sev }} {{ sev[r.sev] }}</td>
+  <td>{{ r.device or r.host }}</td><td class="mut" data-v="{{ r.ip_key }}">{{ r.ip }}</td><td>{{ r.program }}</td><td style="white-space:pre-wrap;word-break:break-word">{{ r.msg }}</td></tr>
  {% else %}<tr><td colspan="6" class="mut">No message.</td></tr>{% endfor %}</tbody></table>
 </div>
-<style>.sev0,.sev1,.sev2,.sev3{color:var(--err);font-weight:600}.sev4{color:var(--warn);font-weight:600}.sev5{color:var(--acc)}.sev7{color:var(--mut)}</style>
+<style>.sev0,.sev1,.sev2,.sev3{color:var(--err);font-weight:600}.sev4{color:var(--warn);font-weight:600}.sev5{color:var(--acc)}.sev7{color:var(--mut)}
+#slast th{vertical-align:top;white-space:nowrap}#slast .hd{display:flex;align-items:center;gap:5px}
+#slast .tt{cursor:pointer;user-select:none}#slast .so{cursor:pointer;color:var(--mut);font-size:12px;user-select:none}#slast .so.on{color:var(--acc);font-weight:700}
+#slast .fn{cursor:pointer;color:var(--mut);display:inline-flex;margin-left:auto}#slast .fn.on{color:var(--acc)}
+#slast .fi{margin-top:4px;padding:3px 5px;width:100%;min-width:70px;font-weight:400}</style>
 <script>
-(function(){const t=document.getElementById('slast');const ins=[...t.querySelectorAll('tr.flt input')];
- function apply(){const f=ins.map(i=>i.value.trim().toLowerCase());
-  t.querySelectorAll('tbody tr').forEach(tr=>{const c=tr.children;let ok=true;
-   f.forEach((v,i)=>{if(v&&c[i]&&!c[i].textContent.toLowerCase().includes(v))ok=false});tr.style.display=ok?'':'none'})}
- ins.forEach(i=>i.addEventListener('input',apply));})();
+(function(){const t=document.getElementById('slast'),tb=t.tBodies[0],ths=[...t.tHead.rows[0].cells];
+ const rows=[...tb.querySelectorAll('tr[data-i]')];let sc=-1,sd=0;
+ const val=(tr,c)=>{const td=tr.children[c];return td.dataset.v!==undefined?td.dataset.v:td.textContent.trim().toLowerCase()};
+ const num=v=>v!==''&&!isNaN(v);
+ function draw(){
+  ths.forEach((th,i)=>{const s=th.querySelector('.so');s.textContent=i!==sc||!sd?'\u21D5':(sd>0?'\u25B2':'\u25BC');s.classList.toggle('on',i===sc&&sd!==0)});
+  let list=rows.slice();
+  if(sc>=0&&sd){list.sort((a,b)=>{const x=val(a,sc),y=val(b,sc);const r=num(x)&&num(y)?x-y:x.localeCompare(y);return r*sd||(a.dataset.i-b.dataset.i)})}
+  const f=ths.map(th=>th.querySelector('.fi').value.trim().toLowerCase());let n=0;
+  list.forEach(tr=>{let ok=true;f.forEach((v,i)=>{if(v&&!tr.children[i].textContent.toLowerCase().includes(v))ok=false});
+   tr.style.display=ok?'':'none';if(ok)n++;tb.appendChild(tr)});
+  document.getElementById('slcount').textContent=n;
+  ths.forEach(th=>th.querySelector('.fn').classList.toggle('on',th.querySelector('.fi').value.trim()!==''));}
+ ths.forEach((th,i)=>{const fi=th.querySelector('.fi');
+  const cyc=e=>{e.stopPropagation();if(sc!==i){sc=i;sd=1}else{sd=sd===1?-1:(sd===-1?0:1)}draw()};
+  th.querySelector('.tt').addEventListener('click',cyc);th.querySelector('.so').addEventListener('click',cyc);
+  th.querySelector('.fn').addEventListener('click',e=>{e.stopPropagation();const show=fi.style.display==='none';fi.style.display=show?'':'none';if(show)fi.focus();else if(fi.value){fi.value='';draw()}});
+  fi.addEventListener('click',e=>e.stopPropagation());fi.addEventListener('input',draw);
+  fi.addEventListener('keydown',e=>{if(e.key==='Escape'){fi.value='';fi.style.display='none';draw()}});});
+ document.getElementById('slreset').addEventListener('click',()=>{sc=-1;sd=0;ths.forEach(th=>{const fi=th.querySelector('.fi');fi.value='';fi.style.display='none'});draw()});
+ draw();})();
 </script>"""
 
 SYSLOG_PAGE = """
@@ -5712,7 +5733,7 @@ def sl_nav(active):
         items.append(("syslog_rules", "Alerts"))
     items.append(("syslog_page", "Status"))
     if admin:
-        items += [("syslog_setup", "Device setup"), ("syslog_exports", "Exports"), ("syslog_settings", "Settings")]
+        items += [("syslog_setup", "Setup your devices"), ("syslog_exports", "Exports"), ("syslog_settings", "Settings")]
     return SL_NAV_HTML.format(links="".join('<a class="btn%s" href="%s">%s</a>' % ("" if ep == active else " sec", url_for(ep), lbl)
                                             for ep, lbl in items))
 
@@ -5916,6 +5937,10 @@ def syslog_last():
                 rows = cur.fetchall()
         finally:
             conn.close()
+        for r in rows:
+            ip = str(r.get("ip") or "")
+            r["ip_key"] = ".".join("%03d" % int(x) for x in ip.split(".")) if ip.count(".") == 3 and ip.replace(".", "").isdigit() else ip.lower()
+            r["received"] = str(r["received"])
     except Exception as e:
         err = "Syslog store: %s" % e
     return page("Syslog", SYSLOG_LAST, sl_nav=sl_nav("syslog_last"), rows=rows, err=err, sev=SEVERITIES, user=g.get("user"))
@@ -6486,7 +6511,7 @@ LOGIN = """
 
 IPM_NAV = """<div class="bar" style="margin-bottom:10px">
  <a class="btn {{ '' if tab == 'search' else 'sec' }}" href="{{ url_for('ipm_search') }}">Search</a>
- <a class="btn {{ '' if tab == 'changes' else 'sec' }}" href="{{ url_for('ipm_changes') }}">Changes</a>
+ <a class="btn {{ '' if tab == 'changes' else 'sec' }}" href="{{ url_for('ipm_changes') }}">List / DB</a>
  <a class="btn {{ '' if tab == 'conflicts' else 'sec' }}" href="{{ url_for('ipm_conflicts') }}">Conflicts</a>
  <a class="btn {{ '' if tab == 'noip' else 'sec' }}" href="{{ url_for('ipm_noip') }}">MACs without IP</a>
  {% if user and user.role == 'admin' %}<a class="btn sec" href="{{ url_for('ipm_collectors') }}">Collectors</a>{% endif %}
