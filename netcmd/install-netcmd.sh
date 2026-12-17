@@ -5690,10 +5690,10 @@ SYSLOG_LAST = """
   {% macro head(i, t, k) %}<th data-c="{{ i }}"><span class="hd"><span class="tt">{{ t }}</span><span class="so">&#8661;</span><span class="fn{{ ' on' if active[k] }}" title="Filter"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 4h18l-7 8v6l-4 2v-8z"/></svg></span></span>
    <div class="fp">{{ caller() }}<div class="fb"><button type="submit">Apply</button> <button type="button" class="sec fc">Clear</button></div></div></th>{% endmacro %}
   {% call head(0, 'Received', 'rec') %}<label>From</label><input type="datetime-local" name="from" value="{{ f['from'] }}"><label>To</label><input type="datetime-local" name="to" value="{{ f.to }}">{% endcall %}
-  {% call head(1, 'Severity', 'sev') %}<div class="ck">{% for i in range(8) %}<label><input type="checkbox" name="sev" value="{{ i }}" {{ 'checked' if i in f.sev }}> {{ i }} {{ sev[i] }}</label>{% endfor %}</div>{% endcall %}
-  {% call head(2, 'Source', 'src') %}<input type="text" class="fs" placeholder="search the list"><div class="ck">{% for r in sources %}<label><input type="checkbox" name="src" value="{{ r.id }}" {{ 'checked' if r.id in f.src }}> {{ label(r) }}</label>{% endfor %}</div>{% endcall %}
-  {% call head(3, 'IP', 'ip') %}<input type="text" class="fs" placeholder="search the list"><div class="ck">{% for ip in ips %}<label><input type="checkbox" name="ip" value="{{ ip }}" {{ 'checked' if ip in f.ip }}> {{ ip }}</label>{% endfor %}</div>{% endcall %}
-  {% call head(4, 'Program', 'prog') %}<input type="text" class="fs" placeholder="search the list"><div class="ck">{% for pr in progs %}<label><input type="checkbox" name="prog" value="{{ pr }}" {{ 'checked' if pr in f.prog }}> {{ pr if pr else '(empty)' }}</label>{% endfor %}</div>{% endcall %}
+  {% call head(1, 'Severity', 'sev') %}<div class="ck"><label class="sal"><input type="checkbox" class="sa"> <b>Select all</b></label>{% for i in range(8) %}<label><input type="checkbox" name="sev" value="{{ i }}" {{ 'checked' if (not f.sev or i in f.sev) }}> {{ i }} {{ sev[i] }}</label>{% endfor %}</div>{% endcall %}
+  {% call head(2, 'Source', 'src') %}<input type="text" class="fs" placeholder="search the list"><div class="ck"><label class="sal"><input type="checkbox" class="sa"> <b>Select all</b></label>{% for r in sources %}<label><input type="checkbox" name="src" value="{{ r.id }}" {{ 'checked' if (not f.src or r.id in f.src) }}> {{ label(r) }}</label>{% endfor %}</div>{% endcall %}
+  {% call head(3, 'IP', 'ip') %}<input type="text" class="fs" placeholder="search the list"><div class="ck"><label class="sal"><input type="checkbox" class="sa"> <b>Select all</b></label>{% for ip in ips %}<label><input type="checkbox" name="ip" value="{{ ip }}" {{ 'checked' if (not f.ip or ip in f.ip) }}> {{ ip }}</label>{% endfor %}</div>{% endcall %}
+  {% call head(4, 'Program', 'prog') %}<input type="text" class="fs" placeholder="search the list"><div class="ck"><label class="sal"><input type="checkbox" class="sa"> <b>Select all</b></label>{% for pr in progs %}<label><input type="checkbox" name="prog" value="{{ pr }}" {{ 'checked' if (not f.prog or pr in f.prog) }}> {{ pr if pr else '(empty)' }}</label>{% endfor %}</div>{% endcall %}
   {% call head(5, 'Message', 'msg') %}<label>Contains</label><input type="text" name="msg" value="{{ f.msg }}" style="min-width:260px">{% endcall %}
  </tr></thead>
  <tbody>{% for r in rows %}<tr data-i="{{ loop.index0 }}"><td data-v="{{ r.received }}">{{ r.received|truncate(19, True, '') }}</td><td class="sev{{ r.sev }}" data-v="{{ r.sev }}">{{ r.sev }} {{ sev[r.sev] }}</td>
@@ -5706,7 +5706,7 @@ SYSLOG_LAST = """
 #slast .fn{cursor:pointer;color:var(--mut);display:inline-flex;margin-left:auto;padding:2px}#slast .fn.on{color:#fff;background:var(--acc);border-radius:3px}
 #slast .fp{display:none;position:absolute;top:100%;left:0;z-index:50;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px;min-width:230px;box-shadow:0 6px 18px rgba(0,0,0,.18);font-weight:400}
 #slast th:last-child .fp{left:auto;right:0}#slast .fp.open{display:block}
-#slast .fp .ck{max-height:240px;overflow:auto;margin:4px 0}#slast .fp .ck label{display:block;font-weight:400;margin:2px 0;white-space:nowrap}
+#slast .fp .ck{max-height:240px;overflow:auto;margin:4px 0}#slast .fp .ck label{display:block;font-weight:400;margin:2px 0;white-space:nowrap}#slast .fp .ck .sal{border-bottom:1px solid var(--line);padding-bottom:3px;margin-bottom:4px}
 #slast .fp .fs{width:100%;padding:3px 5px}#slast .fp input[type=datetime-local],#slast .fp input[name=msg]{width:100%;padding:3px 5px}
 #slast .fb{margin-top:6px;display:flex;gap:6px}</style>
 <script>
@@ -5727,9 +5727,14 @@ SYSLOG_LAST = """
   th.querySelector('.fn').addEventListener('click',e=>{e.stopPropagation();closeAll(fp);fp.classList.toggle('open');const x=fp.querySelector('input[type=text],input[type=datetime-local]');if(fp.classList.contains('open')&&x)x.focus()});
   fp.addEventListener('click',e=>e.stopPropagation());
   fp.querySelector('.fc').addEventListener('click',()=>{fp.querySelectorAll('input').forEach(x=>{if(x.type==='checkbox')x.checked=false;else x.value=''});document.getElementById('slf').submit()});
-  const q=fp.querySelector('.fs');if(q)q.addEventListener('input',()=>{const v=q.value.toLowerCase();fp.querySelectorAll('.ck label').forEach(l=>l.style.display=l.textContent.toLowerCase().includes(v)?'':'none')});
+  const sa=fp.querySelector('.sa'),items=()=>[...fp.querySelectorAll('.ck label:not(.sal) input')];
+  const sync=()=>{if(!sa)return;const it=items(),n=it.filter(x=>x.checked).length;sa.checked=n===it.length;sa.indeterminate=n>0&&n<it.length};
+  if(sa){sa.addEventListener('change',()=>{items().forEach(x=>{if(x.closest('label').style.display!=='none')x.checked=sa.checked});sync()});items().forEach(x=>x.addEventListener('change',sync));sync()}
+  const q=fp.querySelector('.fs');if(q)q.addEventListener('input',()=>{const v=q.value.toLowerCase();fp.querySelectorAll('.ck label:not(.sal)').forEach(l=>l.style.display=l.textContent.toLowerCase().includes(v)?'':'none')});
   if(q)q.addEventListener('keydown',e=>{if(e.key==='Enter')e.preventDefault()});
   fp.addEventListener('keydown',e=>{if(e.key==='Escape')fp.classList.remove('open')});});
+ document.getElementById('slf').addEventListener('submit',()=>{document.querySelectorAll('#slast .fp .ck').forEach(ck=>{const it=[...ck.querySelectorAll('label:not(.sal) input')];
+  if(it.length&&it.every(x=>x.checked))it.forEach(x=>x.disabled=true)})});
  document.addEventListener('click',()=>closeAll(null));
  draw();})();
 </script>"""

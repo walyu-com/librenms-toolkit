@@ -57,7 +57,8 @@ partitions, size limit, LibreNMS matching).
 
 NetCmd > Syslog > **Last Messages** (v19.7): the 300 newest messages matching the column filters, run
 by the database: funnel right of each title (Received: start and end date-time; Severity, Source, IP,
-Program: lists with several choices and a search box; Message: contains). Click a title: ascending,
+Program: lists with several choices, a search box and Select all - everything is selected when the
+column has no filter, untick what is not wanted; Message: contains). Click a title: ascending,
 descending, no sort. **Reset** removes the filters and the sort. The filters are in the page address.
 
 NetCmd > Syslog > **View and Export**: period, maximum severity, facility, sources (several), and conditions
