@@ -200,7 +200,7 @@ cat > /tmp/netcmd-menu.blade.php <<'EOF_NETCMDPLUGIN_MENU'
                         <li><a href="{{ $nc }}/ipmac" target="_blank" rel="noopener"><i class="fa fa-search fa-fw fa-lg" aria-hidden="true"></i> IP-MAC search</a></li>
                         <li role="presentation" class="divider"></li>
                         <li class="dropdown-header">Syslog</li>
-                        <li><a href="{{ $nc }}/syslog/last" target="_blank" rel="noopener"><i class="fa fa-list fa-fw fa-lg" aria-hidden="true"></i> Last 1000 Messages</a></li>
+                        <li><a href="{{ $nc }}/syslog/last" target="_blank" rel="noopener"><i class="fa fa-list fa-fw fa-lg" aria-hidden="true"></i> Last Messages</a></li>
                         <li><a href="{{ $nc }}/syslog/messages" target="_blank" rel="noopener"><i class="fa fa-filter fa-fw fa-lg" aria-hidden="true"></i> View and Export</a></li>
                         <li><a href="{{ $nc }}/syslog" target="_blank" rel="noopener"><i class="fa fa-heartbeat fa-fw fa-lg" aria-hidden="true"></i> Status</a></li>
                         <li role="presentation" class="divider"></li>
