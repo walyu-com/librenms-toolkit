@@ -70,8 +70,20 @@ The filter is in the page address: it can be bookmarked or sent.
 ## Exports (admins)
 
 - Formats txt, csv (Excel-ready, UTF-8 BOM), xlsx, jsonl (one JSON object per line, for an AI or a SIEM).
-- *Group repetitions* (default): one line per identical message (source, severity, program, text) with
-  count, first and last time.
+- Grouping (v19.7.4):
+  | Choice | One line per |
+  | --- | --- |
+  | no grouping | message |
+  | group repetitions per device (default) | identical message of one source (severity, program, text): count, first and last time |
+  | group repetitions across devices | identical message of all sources: count, number and list of devices, first and last time |
+- *Merge variable numbers* (option, v19.7.4): numbers standing alone are replaced by `#` before grouping
+  (`Rx power -12.34 dBm` and `Rx power -9.80 dBm` give one line); port names (`Gi1/0/2`), IP and MAC
+  addresses, times and words with digits are kept. Column `example` = one original message.
+- Coverage (v19.7.4): first lines of the file (`# Coverage:` in txt and csv, second row in xlsx, first line
+  `{"summary": ...}` in jsonl), on the View and Export page and in the mail of a background export:
+  messages, devices, first and last message, lines written.
+- `#011` (tab written by rsyslog) is stored as a tab since v19.7.4 and decoded when older messages are
+  displayed or exported.
 - Up to the threshold (Settings, default 10 000 lines, advised value shown from the server memory):
   immediate download. Above: background export (low priority, `netcmd-syslog` service), mail with the
   download link to the user (LibreNMS account e-mail, otherwise the default recipients of the Mail page),
