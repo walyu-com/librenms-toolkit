@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # install-netcmd-plugin.sh - installs or updates the "Netcmd" local plugin for LibreNMS
-# (menu entry + device page links to the netcmd web tool on port 8090)
+# (NetCmd menu in the LibreNMS top bar + device page links to the NetCmd web tool on port 8090)
 # Usage: sudo bash install-netcmd-plugin.sh
 set -euo pipefail
 
@@ -95,8 +95,9 @@ cat > "${PLUGIN_DIR}/DeviceOverview.php" <<'EOF_NETCMDPLUGIN_2'
 
 /*
  * Netcmd - LibreNMS local plugin
- * Device overview bar (Cisco IOS / IOS-XE, Cisco SMB / Catalyst 1300, MikroTik RouterOS): new netcmd run with this device preselected,
- * MAC trace starting from this device, and netcmd history of this device.
+ * Device overview bar: syslog and IP-MAC history of the device (every device), and for network devices
+ * (Cisco IOS / IOS-XE, Cisco SMB / Catalyst 1300, MikroTik RouterOS): new run with this device preselected,
+ * MAC trace starting from this device, command history of this device.
  */
 
 namespace App\Plugins\Netcmd;
@@ -109,18 +110,22 @@ class DeviceOverview extends DeviceOverviewHook
 {
     public function authorize(User $user, Device $device): bool
     {
-        return in_array((string) $device->os, Settings::OS, true) && $user->can('global-read');
+        return $user->can('global-read');
     }
 
     public function data(Device $device, array $settings = []): array
     {
         $base = Settings::baseUrl($settings);
         $ip = (string) $device->hostname; // devices are added by IP in this LibreNMS
+        $net = in_array((string) $device->os, Settings::OS, true);
 
         return [
+            'net' => $net,
             'runUrl' => $base . '/?' . http_build_query(['ip' => $ip]),
             'macTraceUrl' => $base . '/mactrace?' . http_build_query(['ip' => $ip]),
             'historyUrl' => $base . '/devices?' . http_build_query(['ip' => $ip]),
+            'syslogUrl' => $base . '/syslog/messages?' . http_build_query(['ip' => $ip]),
+            'ipmacUrl' => $base . '/ipmac?' . http_build_query(['q' => $ip]),
             'homeUrl' => $base . '/',
         ];
     }
@@ -132,11 +137,15 @@ EOF_NETCMDPLUGIN_3
 cat > "${PLUGIN_DIR}/resources/views/device-overview.blade.php" <<'EOF_NETCMDPLUGIN_4'
 <div class="tw:mb-5 tw:rounded-lg tw:border tw:border-gray-300 tw:shadow-sm tw:dark:border-dark-gray-200">
     <div class="tw:px-4 tw:py-2.5 tw:bg-neutral-100 tw:text-neutral-700 tw:dark:bg-dark-gray-200 tw:dark:text-dark-white-200">
-        <i class="fa fa-terminal fa-fw" aria-hidden="true"></i> <strong>netcmd</strong>
+        <i class="fa fa-terminal fa-fw" aria-hidden="true"></i> <strong>NetCmd</strong>
+        @if ($net)
         <a href="{{ $runUrl }}" target="_blank" rel="noopener" style="margin-left:15px">New run on this device</a>
         <a href="{{ $macTraceUrl }}" target="_blank" rel="noopener" style="margin-left:15px">MAC trace from this device</a>
-        <a href="{{ $historyUrl }}" target="_blank" rel="noopener" style="margin-left:15px">Command history of this device</a>
-        <a href="{{ $homeUrl }}" target="_blank" rel="noopener" style="margin-left:15px">Open netcmd</a>
+        <a href="{{ $historyUrl }}" target="_blank" rel="noopener" style="margin-left:15px">Command history</a>
+        @endif
+        <a href="{{ $syslogUrl }}" target="_blank" rel="noopener" style="margin-left:15px">Syslog of this device</a>
+        <a href="{{ $ipmacUrl }}" target="_blank" rel="noopener" style="margin-left:15px">IP-MAC of this device</a>
+        <a href="{{ $homeUrl }}" target="_blank" rel="noopener" style="margin-left:15px">Open NetCmd</a>
     </div>
 </div>
 EOF_NETCMDPLUGIN_4
@@ -158,6 +167,59 @@ cat > "${PLUGIN_DIR}/resources/views/settings.blade.php" <<'EOF_NETCMDPLUGIN_5'
     </form>
 </div>
 EOF_NETCMDPLUGIN_5
+
+# NetCmd entry in the LibreNMS top menu: resources/views/menu/custom.blade.php is included by the LibreNMS
+# menu (@includeIf('menu.custom')) and ignored by git in LibreNMS (does not block daily.sh)
+CUSTOM="${LNMS_DIR}/resources/views/menu/custom.blade.php"
+mkdir -p "$(dirname "${CUSTOM}")"
+cat > /tmp/netcmd-menu.blade.php <<'EOF_NETCMDPLUGIN_MENU'
+{{-- netcmd-begin: NetCmd menu, written by install-netcmd-plugin.sh (Walyu PTE LTD, Apache-2.0) --}}
+@php
+    try {
+        $ncSettings = (array) (\App\Models\Plugin::where('plugin_name', 'Netcmd')->value('settings') ?? []);
+        if (is_string($ncSettings[0] ?? null)) { $ncSettings = (array) json_decode($ncSettings[0], true); }
+        $nc = class_exists(\App\Plugins\Netcmd\Settings::class) ? \App\Plugins\Netcmd\Settings::baseUrl($ncSettings) : '';
+    } catch (\Throwable $e) {
+        $nc = '';
+    }
+@endphp
+@if ($nc !== '' && auth()->check() && auth()->user()->can('global-read'))
+                <li class="dropdown">
+                    <a href="#" class="dropdown-toggle" data-hover="dropdown" data-toggle="dropdown">
+                        <i class="fa fa-terminal fa-fw fa-lg" aria-hidden="true"></i> NetCmd
+                    </a>
+                    <ul class="dropdown-menu">
+                        <li class="dropdown-header">Scripting</li>
+                        <li><a href="{{ $nc }}/" target="_blank" rel="noopener"><i class="fa fa-terminal fa-fw fa-lg" aria-hidden="true"></i> Common Scripting</a></li>
+                        <li><a href="{{ $nc }}/multi" target="_blank" rel="noopener"><i class="fa fa-sitemap fa-fw fa-lg" aria-hidden="true"></i> Multi Scripting</a></li>
+                        <li><a href="{{ $nc }}/scripts" target="_blank" rel="noopener"><i class="fa fa-book fa-fw fa-lg" aria-hidden="true"></i> Scripts Library</a></li>
+                        <li><a href="{{ $nc }}/history?kind=scripting" target="_blank" rel="noopener"><i class="fa fa-history fa-fw fa-lg" aria-hidden="true"></i> History</a></li>
+                        <li role="presentation" class="divider"></li>
+                        <li class="dropdown-header">MAC/IP-Locate</li>
+                        <li><a href="{{ $nc }}/mactrace" target="_blank" rel="noopener"><i class="fa fa-map-marker fa-fw fa-lg" aria-hidden="true"></i> Trace</a></li>
+                        <li><a href="{{ $nc }}/ipmac" target="_blank" rel="noopener"><i class="fa fa-search fa-fw fa-lg" aria-hidden="true"></i> IP-MAC search</a></li>
+                        <li role="presentation" class="divider"></li>
+                        <li class="dropdown-header">Syslog</li>
+                        <li><a href="{{ $nc }}/syslog/last" target="_blank" rel="noopener"><i class="fa fa-list fa-fw fa-lg" aria-hidden="true"></i> Last 1000 Messages</a></li>
+                        <li><a href="{{ $nc }}/syslog/messages" target="_blank" rel="noopener"><i class="fa fa-filter fa-fw fa-lg" aria-hidden="true"></i> View and Export</a></li>
+                        <li><a href="{{ $nc }}/syslog" target="_blank" rel="noopener"><i class="fa fa-heartbeat fa-fw fa-lg" aria-hidden="true"></i> Status</a></li>
+                        <li role="presentation" class="divider"></li>
+                        <li><a href="{{ $nc }}/settings" target="_blank" rel="noopener"><i class="fa fa-cog fa-fw fa-lg" aria-hidden="true"></i> Settings</a></li>
+                    </ul>
+                </li>
+@endif
+{{-- netcmd-end --}}
+EOF_NETCMDPLUGIN_MENU
+python3 - "${CUSTOM}" /tmp/netcmd-menu.blade.php << 'EOF_PY'
+import re, sys, os
+path, block = sys.argv[1], open(sys.argv[2]).read().rstrip("\n") + "\n"
+old = open(path).read() if os.path.exists(path) else ""
+pat = re.compile(r"\{\{-- netcmd-begin.*?\{\{-- netcmd-end --\}\}\n?", re.S)
+new = pat.sub(lambda m: block, old) if pat.search(old) else (old.rstrip("\n") + "\n" if old.strip() else "") + block
+open(path, "w").write(new)
+EOF_PY
+rm -f /tmp/netcmd-menu.blade.php
+chown librenms:librenms "${CUSTOM}"; chmod 644 "${CUSTOM}"
 
 chown -R librenms:librenms "${PLUGIN_DIR}"
 find "${PLUGIN_DIR}" -type d -exec chmod 755 {} +
